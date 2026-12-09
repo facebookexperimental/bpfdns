@@ -1,0 +1,1089 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This software may be used and distributed according to the terms of the
+ * GNU General Public License version 2.
+ */
+
+#include <arpa/inet.h>
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include <gtest/gtest.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/pkt_cls.h>
+#include <linux/udp.h>
+#include <sys/resource.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <vector>
+
+#include "bpfdns/dns.shared.h"
+#include "bpfdns/dns.tc.skel.h"
+#include "bpfdns/dns.xdp.skel.h"
+
+namespace {
+
+// DNS wire format sizes (matching dns.types.h but C++-safe)
+constexpr size_t kDnsHeaderSize = 12; // struct header: 6 x uint16_t
+constexpr size_t kDnsQueryInfoSize = 4; // struct domain_info: type + class
+constexpr size_t kMaxSupportedFqdnLen = MAX_SUPPORTED_FQDN_LEN;
+
+constexpr uint16_t kDnsPort = 53;
+constexpr uint16_t kClientPort = 12345;
+constexpr uint16_t kDnsQueryTypeA = 1;
+constexpr uint16_t kDnsQueryTypeAAAA = 28;
+constexpr uint16_t kDnsQueryTypeMX = 15;
+constexpr uint16_t kDnsClassIN = 1;
+constexpr uint16_t kDnsClassCH = 3;
+constexpr uint16_t kDnsFlagQR = 1 << 15;
+constexpr int kDnsOpcodeShift = 11;
+constexpr uint16_t kDnsFlagAA = 1 << 10;
+constexpr uint16_t kDnsFlagRD = 1 << 8;
+constexpr uint16_t kDnsFlagAD = 1 << 5;
+constexpr uint16_t kDnsPointer = 0xc00c;
+constexpr uint32_t kDnsTTL = 12345;
+// struct answer_v4 (packed): pointer(2) + type(2) + class(2) + ttl(4) +
+// datalen(2) + addr(4) = 16
+constexpr size_t kAnswerV4Size = 16;
+// struct answer_v6 (packed): pointer(2) + type(2) + class(2) + ttl(4) +
+// datalen(2) + addr(16) = 28
+constexpr size_t kAnswerV6Size = 28;
+// EDNS OPT record (11) holding one option header (4), without option data
+constexpr size_t kEdnsOptSize = 15;
+constexpr uint64_t kNsPerSec = 1000000000;
+
+uint64_t monotonicNs() {
+  struct timespec ts = {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * kNsPerSec + ts.tv_nsec;
+}
+
+bool kernelAtLeast(int major, int minor) {
+  struct utsname name = {};
+  int kernelMajor = 0;
+  int kernelMinor = 0;
+  return uname(&name) == 0 &&
+      sscanf(name.release, "%d.%d", &kernelMajor, &kernelMinor) == 2 &&
+      (kernelMajor > major || (kernelMajor == major && kernelMinor >= minor));
+}
+
+// Encode a domain name in DNS wire format.
+// "example.com" -> "\x07""example""\x03""com""\x00"
+std::vector<uint8_t> encodeDnsName(const std::string& domain) {
+  std::vector<uint8_t> result;
+  size_t pos = 0;
+  while (pos < domain.size()) {
+    size_t dot = domain.find('.', pos);
+    if (dot == std::string::npos) {
+      dot = domain.size();
+    }
+    uint8_t labelLen = static_cast<uint8_t>(dot - pos);
+    result.push_back(labelLen);
+    for (size_t i = pos; i < dot; i++) {
+      result.push_back(static_cast<uint8_t>(domain[i]));
+    }
+    pos = dot + 1;
+  }
+  result.push_back(0); // null terminator
+  return result;
+}
+
+// Write a DNS header into a buffer at the given offset
+void writeDnsHeader(
+    std::vector<uint8_t>& pkt,
+    size_t off,
+    uint16_t transId,
+    uint16_t flags,
+    uint16_t qdcount,
+    uint16_t ancount,
+    uint16_t nscount,
+    uint16_t arcount) {
+  auto put16 = [&](size_t o, uint16_t v) {
+    v = htons(v);
+    memcpy(pkt.data() + o, &v, 2);
+  };
+  put16(off + 0, transId);
+  put16(off + 2, flags);
+  put16(off + 4, qdcount);
+  put16(off + 6, ancount);
+  put16(off + 8, nscount);
+  put16(off + 10, arcount);
+}
+
+// Write DNS query info (type + class) into a buffer
+void writeDnsQueryInfo(
+    std::vector<uint8_t>& pkt,
+    size_t off,
+    uint16_t qtype,
+    uint16_t qclass) {
+  uint16_t v = htons(qtype);
+  memcpy(pkt.data() + off, &v, 2);
+  v = htons(qclass);
+  memcpy(pkt.data() + off + 2, &v, 2);
+}
+
+// Build a DNS query packet: Eth + IPv6 + UDP + DNS header + domain + query
+// info, followed by an EDNS OPT record with ednsPadding bytes of padding if
+// non-zero.
+std::vector<uint8_t> buildDnsQueryPacket(
+    const std::string& domain,
+    uint16_t queryType,
+    uint16_t ednsPadding = 0) {
+  auto dnsName = encodeDnsName(domain);
+  uint32_t dname_len = static_cast<uint32_t>(dnsName.size());
+  uint32_t optLen = ednsPadding ? kEdnsOptSize + ednsPadding : 0;
+
+  uint32_t dnsPayloadLen =
+      kDnsHeaderSize + dname_len + kDnsQueryInfoSize + optLen;
+  uint32_t udpPayloadLen = sizeof(struct udphdr) + dnsPayloadLen;
+
+  std::vector<uint8_t> pkt(
+      sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + udpPayloadLen, 0);
+
+  // Ethernet header, between unicast addresses
+  auto* eth = reinterpret_cast<struct ethhdr*>(pkt.data());
+  memset(eth->h_dest, 0x12, ETH_ALEN);
+  memset(eth->h_source, 0x22, ETH_ALEN);
+  eth->h_proto = htons(ETH_P_IPV6);
+
+  // IPv6 header
+  auto* ip6h =
+      reinterpret_cast<struct ipv6hdr*>(pkt.data() + sizeof(struct ethhdr));
+  ip6h->version = 6;
+  ip6h->payload_len = htons(udpPayloadLen);
+  ip6h->nexthdr = IPPROTO_UDP;
+  ip6h->hop_limit = 64;
+  inet_pton(AF_INET6, "fd00::1", &ip6h->saddr);
+  inet_pton(AF_INET6, "fd00::2", &ip6h->daddr);
+
+  // UDP header
+  size_t udpOff = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+  auto* udp = reinterpret_cast<struct udphdr*>(pkt.data() + udpOff);
+  udp->source = htons(kClientPort);
+  udp->dest = htons(kDnsPort);
+  udp->len = htons(udpPayloadLen);
+  udp->check = 0;
+
+  // DNS header
+  size_t dnsOff = udpOff + sizeof(struct udphdr);
+  writeDnsHeader(pkt, dnsOff, 0x1234, 0, 1, 0, 0, ednsPadding ? 1 : 0);
+
+  // Domain name
+  size_t nameOff = dnsOff + kDnsHeaderSize;
+  memcpy(pkt.data() + nameOff, dnsName.data(), dname_len);
+
+  // Query info (type + class)
+  writeDnsQueryInfo(pkt, nameOff + dname_len, queryType, kDnsClassIN);
+
+  if (ednsPadding) {
+    // OPT record: root name, TYPE 41, CLASS 4096 (UDP size), TTL 0, RDLENGTH,
+    // holding a padding option (CODE 12) of zero bytes.
+    size_t optOff = nameOff + dname_len + kDnsQueryInfoSize;
+    auto put16 = [&](size_t o, uint16_t v) {
+      v = htons(v);
+      memcpy(pkt.data() + optOff + o, &v, 2);
+    };
+    put16(1, 41);
+    put16(3, 4096);
+    put16(9, 4 + ednsPadding);
+    put16(11, 12);
+    put16(13, ednsPadding);
+  }
+
+  return pkt;
+}
+
+std::vector<uint8_t> buildNonIPv6Packet() {
+  std::vector<uint8_t> pkt(64, 0);
+  auto* eth = reinterpret_cast<struct ethhdr*>(pkt.data());
+  eth->h_proto = htons(ETH_P_IP);
+  return pkt;
+}
+
+std::vector<uint8_t> buildIPv6TcpPacket() {
+  std::vector<uint8_t> pkt(
+      sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + 20, 0);
+  auto* eth = reinterpret_cast<struct ethhdr*>(pkt.data());
+  eth->h_proto = htons(ETH_P_IPV6);
+  auto* ip6h =
+      reinterpret_cast<struct ipv6hdr*>(pkt.data() + sizeof(struct ethhdr));
+  ip6h->version = 6;
+  ip6h->nexthdr = IPPROTO_TCP;
+  ip6h->payload_len = htons(20);
+  ip6h->hop_limit = 64;
+  return pkt;
+}
+
+std::vector<uint8_t> buildNonDnsPortPacket() {
+  std::vector<uint8_t> pkt(
+      sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct udphdr),
+      0);
+  auto* eth = reinterpret_cast<struct ethhdr*>(pkt.data());
+  eth->h_proto = htons(ETH_P_IPV6);
+  auto* ip6h =
+      reinterpret_cast<struct ipv6hdr*>(pkt.data() + sizeof(struct ethhdr));
+  ip6h->version = 6;
+  ip6h->nexthdr = IPPROTO_UDP;
+  ip6h->payload_len = htons(sizeof(struct udphdr));
+  ip6h->hop_limit = 64;
+  auto* udp = reinterpret_cast<struct udphdr*>(
+      pkt.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr));
+  udp->source = htons(kClientPort);
+  udp->dest = htons(8080);
+  udp->len = htons(sizeof(struct udphdr));
+  return pkt;
+}
+
+// Read a uint16_t from network byte order at offset
+uint16_t readU16(const std::vector<uint8_t>& data, size_t off) {
+  uint16_t v;
+  memcpy(&v, data.data() + off, 2);
+  return ntohs(v);
+}
+
+// Write a uint16_t in network byte order at offset
+void writeU16(std::vector<uint8_t>& data, size_t off, uint16_t v) {
+  v = htons(v);
+  memcpy(data.data() + off, &v, 2);
+}
+
+// Ones' complement sum of len bytes at off, added to sum.
+uint16_t onesComplementSum(
+    const std::vector<uint8_t>& pkt,
+    size_t off,
+    size_t len,
+    uint32_t sum = 0) {
+  for (size_t i = 0; i < len; i += 2) {
+    sum += pkt[off + i] << 8 | (i + 1 < len ? pkt[off + i + 1] : 0);
+  }
+  while (sum >> 16) {
+    sum = (sum & 0xffff) + (sum >> 16);
+  }
+  return static_cast<uint16_t>(sum);
+}
+
+// Ones' complement sum of the pseudo-header and the UDP datagram. It is 0xffff
+// when the UDP checksum is correct.
+uint16_t udpChecksumSum(const std::vector<uint8_t>& pkt, size_t l3Len) {
+  const size_t udpOff = sizeof(struct ethhdr) + l3Len;
+  const uint16_t udpLen = readU16(pkt, udpOff + 4);
+  // Both IP versions end their header with the source and destination address.
+  const size_t addrsLen = l3Len == sizeof(struct iphdr) ? 8 : 32;
+  uint16_t sum =
+      onesComplementSum(pkt, udpOff - addrsLen, addrsLen, udpLen + IPPROTO_UDP);
+  return onesComplementSum(pkt, udpOff, udpLen, sum);
+}
+
+// The same query over IPv4: replace the IPv6 header with an IPv4 one.
+std::vector<uint8_t> toIpv4(std::vector<uint8_t> pkt) {
+  struct iphdr iph = {};
+  iph.version = 4;
+  iph.ihl = 5;
+  iph.tot_len = htons(
+      pkt.size() - sizeof(struct ethhdr) - sizeof(struct ipv6hdr) +
+      sizeof(iph));
+  iph.ttl = 64;
+  iph.protocol = IPPROTO_UDP;
+  inet_pton(AF_INET, "10.0.0.1", &iph.saddr);
+  inet_pton(AF_INET, "10.0.0.2", &iph.daddr);
+  reinterpret_cast<struct ethhdr*>(pkt.data())->h_proto = htons(ETH_P_IP);
+  auto l3 = pkt.begin() + sizeof(struct ethhdr);
+  l3 = pkt.erase(l3, l3 + sizeof(struct ipv6hdr));
+  const auto* bytes = reinterpret_cast<const uint8_t*>(&iph);
+  pkt.insert(l3, bytes, bytes + sizeof(iph));
+  return pkt;
+}
+
+} // namespace
+
+class DnsBpfTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (geteuid() != 0) {
+      GTEST_SKIP() << "BPF_PROG_TEST_RUN needs root";
+    }
+
+    // Bump RLIMIT_MEMLOCK for BPF program loading
+    struct rlimit rlim = {RLIM_INFINITY, RLIM_INFINITY};
+    setrlimit(RLIMIT_MEMLOCK, &rlim);
+
+    if (!kernelAtLeast(6, 4)) {
+      GTEST_SKIP() << "dns_xdp needs Linux 6.4 or newer";
+    }
+    skel_ = dns_xdp_bpf__open_and_load();
+    ASSERT_NE(skel_, nullptr) << "Failed to load dns_xdp: " << strerror(errno);
+    if (!kernelAtLeast(6, 6)) {
+      return; // TCX needs Linux 6.6
+    }
+    // tcx_dns shares the maps of dns_xdp, so every test runs both programs.
+    tcSkel_ = dns_tc_bpf__open();
+    ASSERT_NE(tcSkel_, nullptr)
+        << "Failed to open tcx_dns: " << strerror(errno);
+    struct bpf_map* map = nullptr;
+    bpf_object__for_each_map(map, tcSkel_->obj) {
+      if (!bpf_map__is_internal(map)) {
+        const auto* xdpMap =
+            bpf_object__find_map_by_name(skel_->obj, bpf_map__name(map));
+        ASSERT_EQ(bpf_map__reuse_fd(map, bpf_map__fd(xdpMap)), 0)
+            << bpf_map__name(map);
+      }
+    }
+    ASSERT_EQ(dns_tc_bpf__load(tcSkel_), 0) << "Failed to load tcx_dns";
+  }
+
+  void TearDown() override {
+    if (tcSkel_) {
+      dns_tc_bpf__destroy(tcSkel_);
+      tcSkel_ = nullptr;
+    }
+    if (skel_) {
+      dns_xdp_bpf__destroy(skel_);
+      skel_ = nullptr;
+    }
+  }
+
+  void addDnsRecord(
+      const std::string& domain,
+      const std::vector<uint32_t>& aRecords,
+      const std::vector<std::array<uint8_t, 16>>& aaaaRecords,
+      uint32_t ttl = kDnsTTL) {
+    auto dnsName = encodeDnsName(domain);
+    char key[kMaxSupportedFqdnLen] = {0};
+    memcpy(key, dnsName.data(), dnsName.size());
+
+    struct dns_record value = {};
+    value.a_count = static_cast<__u32>(aRecords.size());
+    value.aaaa_count = static_cast<__u32>(aaaaRecords.size());
+    value.ttl = ttl;
+    for (size_t i = 0; i < aRecords.size() && i < MAX_RECORDS; i++) {
+      value.a_records[i] = aRecords[i];
+    }
+    for (size_t i = 0; i < aaaaRecords.size() && i < MAX_RECORDS; i++) {
+      memcpy(value.aaaa_records[i], aaaaRecords[i].data(), 16);
+    }
+
+    int mapFd = bpf_map__fd(skel_->maps.dns_map);
+    int rc = bpf_map_update_elem(mapFd, &key, &value, BPF_ANY);
+    ASSERT_EQ(rc, 0) << "Failed to add DNS record: " << strerror(errno);
+  }
+
+  void setExpiresNs(uint64_t expiresNs) {
+    const uint32_t key = 0;
+    struct dns_config config = {};
+    config.expires_ns = expiresNs;
+    int rc = bpf_map_update_elem(
+        bpf_map__fd(skel_->maps.dns_config), &key, &config, BPF_ANY);
+    ASSERT_EQ(rc, 0) << "Failed to set expires_ns: " << strerror(errno);
+  }
+
+  void filterServers(const std::vector<std::string>& servers) {
+    const uint8_t listed = 1;
+    for (const auto& server : servers) {
+      struct in6_addr address = {};
+      ASSERT_EQ(inet_pton(AF_INET6, server.c_str(), &address), 1) << server;
+      int rc = bpf_map_update_elem(
+          bpf_map__fd(skel_->maps.dns_servers), &address, &listed, BPF_ANY);
+      ASSERT_EQ(rc, 0) << "Failed to add DNS server: " << strerror(errno);
+    }
+    const uint32_t key = 0;
+    struct dns_config config = {};
+    config.filter_servers = 1;
+    int rc = bpf_map_update_elem(
+        bpf_map__fd(skel_->maps.dns_config), &key, &config, BPF_ANY);
+    ASSERT_EQ(rc, 0) << "Failed to set filter_servers: " << strerror(errno);
+  }
+
+  struct RunResult {
+    int retval;
+    std::vector<uint8_t> data_out;
+  };
+
+  // tcx_dns must reach the same verdict as dns_xdp and leave the same bytes.
+  RunResult runProgram(const std::vector<uint8_t>& pkt) {
+    auto result = testRun(bpf_program__fd(skel_->progs.dns_xdp), pkt);
+    if (tcSkel_) {
+      auto tc = testRun(bpf_program__fd(tcSkel_->progs.tcx_dns), pkt);
+      EXPECT_EQ(
+          tc.retval, result.retval == XDP_TX ? TC_ACT_REDIRECT : TC_ACT_UNSPEC)
+          << "tcx_dns";
+      EXPECT_EQ(tc.data_out, result.data_out) << "tcx_dns";
+    }
+    return result;
+  }
+
+  static RunResult testRun(int progFd, const std::vector<uint8_t>& pkt) {
+    EXPECT_GT(progFd, 0);
+
+    std::vector<uint8_t> out(pkt.size() + 4096, 0);
+
+    struct bpf_test_run_opts opts = {};
+    opts.sz = sizeof(opts);
+    opts.data_in = pkt.data();
+    opts.data_size_in = static_cast<__u32>(pkt.size());
+    opts.data_out = out.data();
+    opts.data_size_out = static_cast<__u32>(out.size());
+    opts.repeat = 1;
+
+    int rc = bpf_prog_test_run_opts(progFd, &opts);
+    EXPECT_EQ(rc, 0) << "bpf_prog_test_run failed: " << strerror(errno);
+
+    out.resize(opts.data_size_out);
+    return {static_cast<int>(opts.retval), std::move(out)};
+  }
+
+  // BPF_PROG_TEST_RUN takes less than a page of skb data, so longer packets run
+  // through dns_xdp only.
+  RunResult runXdp(const std::vector<uint8_t>& pkt) {
+    return testRun(bpf_program__fd(skel_->progs.dns_xdp), pkt);
+  }
+
+  // Offsets within a response packet
+  static constexpr size_t kUdpOff =
+      sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+  static constexpr size_t kDnsOff = kUdpOff + sizeof(struct udphdr);
+  static constexpr size_t kDnsFlagsOff = kDnsOff + 2;
+
+  void verifyDnsResponse(
+      const std::vector<uint8_t>& response,
+      uint16_t expectedQueryType,
+      uint32_t expectedAnswerCount,
+      uint32_t dname_len,
+      size_t l3Len = sizeof(struct ipv6hdr)) {
+    const size_t udpOff = sizeof(struct ethhdr) + l3Len;
+    const size_t dnsOff = udpOff + sizeof(struct udphdr);
+    ASSERT_GE(response.size(), dnsOff + kDnsHeaderSize);
+    ASSERT_GE(response.size(), udpOff + readU16(response, udpOff + 4));
+    EXPECT_EQ(udpChecksumSum(response, l3Len), 0xffff) << "Bad UDP checksum";
+
+    EXPECT_EQ(readU16(response, dnsOff + 2), kDnsFlagQR | kDnsFlagAA);
+    EXPECT_EQ(readU16(response, dnsOff + 4), 1); // qdcount
+    EXPECT_EQ(readU16(response, dnsOff + 6), expectedAnswerCount);
+    EXPECT_EQ(readU16(response, dnsOff + 8), 0); // nscount
+    EXPECT_EQ(readU16(response, dnsOff + 10), 0); // arcount
+
+    // Verify query section type and class in response
+    size_t queryInfoOff = dnsOff + kDnsHeaderSize + dname_len;
+    EXPECT_EQ(readU16(response, queryInfoOff), expectedQueryType);
+    EXPECT_EQ(readU16(response, queryInfoOff + 2), kDnsClassIN);
+
+    // Verify answer records
+    size_t ansOff = dnsOff + kDnsHeaderSize + dname_len + kDnsQueryInfoSize;
+    size_t answerSize =
+        (expectedQueryType == kDnsQueryTypeA) ? kAnswerV4Size : kAnswerV6Size;
+    for (uint32_t i = 0; i < expectedAnswerCount; i++) {
+      ASSERT_GE(response.size(), ansOff + answerSize);
+      EXPECT_EQ(readU16(response, ansOff), kDnsPointer);
+      EXPECT_EQ(readU16(response, ansOff + 2), expectedQueryType);
+      uint32_t ttl;
+      memcpy(&ttl, response.data() + ansOff + 6, 4);
+      EXPECT_EQ(ntohl(ttl), kDnsTTL);
+      ansOff += answerSize;
+    }
+  }
+
+  void verifySwappedAddresses(
+      const std::vector<uint8_t>& query,
+      const std::vector<uint8_t>& response) {
+    // MAC addresses swapped
+    const auto* queryEth = reinterpret_cast<const struct ethhdr*>(query.data());
+    const auto* respEth =
+        reinterpret_cast<const struct ethhdr*>(response.data());
+    EXPECT_EQ(memcmp(queryEth->h_source, respEth->h_dest, ETH_ALEN), 0);
+    EXPECT_EQ(memcmp(queryEth->h_dest, respEth->h_source, ETH_ALEN), 0);
+
+    // IPv6 addresses swapped
+    size_t ip6Off = sizeof(struct ethhdr);
+    const auto* queryIp =
+        reinterpret_cast<const struct ipv6hdr*>(query.data() + ip6Off);
+    const auto* respIp =
+        reinterpret_cast<const struct ipv6hdr*>(response.data() + ip6Off);
+    EXPECT_EQ(
+        memcmp(&queryIp->saddr, &respIp->daddr, sizeof(struct in6_addr)), 0);
+    EXPECT_EQ(
+        memcmp(&queryIp->daddr, &respIp->saddr, sizeof(struct in6_addr)), 0);
+
+    // UDP ports swapped
+    const auto* queryUdp =
+        reinterpret_cast<const struct udphdr*>(query.data() + kUdpOff);
+    const auto* respUdp =
+        reinterpret_cast<const struct udphdr*>(response.data() + kUdpOff);
+    EXPECT_EQ(queryUdp->source, respUdp->dest);
+    EXPECT_EQ(queryUdp->dest, respUdp->source);
+  }
+
+  void verifyIpv4Header(
+      const std::vector<uint8_t>& query,
+      const std::vector<uint8_t>& response) {
+    const size_t ipOff = sizeof(struct ethhdr);
+    ASSERT_GE(response.size(), ipOff + sizeof(struct iphdr));
+    EXPECT_EQ(onesComplementSum(response, ipOff, sizeof(struct iphdr)), 0xffff)
+        << "Bad IPv4 header checksum";
+    const auto* queryIp =
+        reinterpret_cast<const struct iphdr*>(query.data() + ipOff);
+    const auto* respIp =
+        reinterpret_cast<const struct iphdr*>(response.data() + ipOff);
+    EXPECT_EQ(ntohs(respIp->tot_len), response.size() - ipOff);
+    EXPECT_EQ(respIp->saddr, queryIp->daddr);
+    EXPECT_EQ(respIp->daddr, queryIp->saddr);
+  }
+
+  struct dns_xdp_bpf* skel_ = nullptr;
+  struct dns_tc_bpf* tcSkel_ = nullptr;
+};
+
+// --- Pass-through tests ---
+
+TEST_F(DnsBpfTest, PassThrough_NonIPv6) {
+  auto pkt = buildNonIPv6Packet();
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+}
+
+TEST_F(DnsBpfTest, PassThrough_NonUDP) {
+  auto pkt = buildIPv6TcpPacket();
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+}
+
+TEST_F(DnsBpfTest, PassThrough_NonDNSPort) {
+  auto pkt = buildNonDnsPortPacket();
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+}
+
+TEST_F(DnsBpfTest, PassThrough_UnknownDomain) {
+  auto pkt = buildDnsQueryPacket("unknown.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+}
+
+TEST_F(DnsBpfTest, PassThrough_UnsupportedType) {
+  addDnsRecord("google.com", {0x01020304}, {});
+  auto pkt = buildDnsQueryPacket("google.com", kDnsQueryTypeMX);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+}
+
+TEST_F(DnsBpfTest, PassThrough_BroadcastAndMulticastMac) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  auto* eth = reinterpret_cast<struct ethhdr*>(pkt.data());
+  memset(eth->h_dest, 0xff, ETH_ALEN);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+
+  // IPv6 all-nodes multicast
+  const uint8_t multicast[ETH_ALEN] = {0x33, 0x33, 0, 0, 0, 1};
+  memcpy(eth->h_dest, multicast, ETH_ALEN);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_PASS);
+}
+
+// --- A record response tests with varying dname_len alignments ---
+
+TEST_F(DnsBpfTest, Response_A_Aligned4) {
+  // "google.com" -> dname_len=12 (12%4==0)
+  uint32_t ip = htonl(0xC0A80001);
+  addDnsRecord("google.com", {ip}, {});
+  auto pkt = buildDnsQueryPacket("google.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("google.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, Response_A_Mod4_Eq1) {
+  // "example.com" -> dname_len=13 (13%4==1)
+  uint32_t ip = htonl(0x0A000001);
+  addDnsRecord("example.com", {ip}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("example.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, Response_A_Mod4_Eq2) {
+  // "facebook.com" -> dname_len=14 (14%4==2)
+  uint32_t ip = htonl(0xAC100001);
+  addDnsRecord("facebook.com", {ip}, {});
+  auto pkt = buildDnsQueryPacket("facebook.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("facebook.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, Response_A_Mod4_Eq3) {
+  // "apple.com" -> dname_len=11 (11%4==3)
+  uint32_t ip = htonl(0xC0A80101);
+  addDnsRecord("apple.com", {ip}, {});
+  auto pkt = buildDnsQueryPacket("apple.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("apple.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, Response_A_LongestName) {
+  // The longest DNS name: dname_len=255 (255%4==3)
+  const std::string domain = std::string(63, 'a') + "." + std::string(63, 'b') +
+      "." + std::string(63, 'c') + "." + std::string(61, 'd');
+  auto dnsName = encodeDnsName(domain);
+  ASSERT_EQ(dnsName.size(), 255u);
+  uint32_t ip = htonl(0x0A000001);
+  addDnsRecord(domain, {ip}, {});
+  auto pkt = buildDnsQueryPacket(domain, kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, PassThrough_NameAtBufferSize) {
+  const std::string domain = std::string(63, 'a') + "." + std::string(63, 'b') +
+      "." + std::string(63, 'c') + "." + std::string(62, 'd');
+  ASSERT_EQ(encodeDnsName(domain).size(), 256u);
+  addDnsRecord(domain, {htonl(0x0A000001)}, {});
+  auto pkt = buildDnsQueryPacket(domain, kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+TEST_F(DnsBpfTest, PassThrough_NameBeyondBufferSize) {
+  const std::string domain = std::string(63, 'a') + "." + std::string(63, 'b') +
+      "." + std::string(63, 'c') + "." + std::string(63, 'd');
+  ASSERT_EQ(encodeDnsName(domain).size(), 257u);
+  auto pkt = buildDnsQueryPacket(domain, kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+// --- AAAA record response test ---
+
+TEST_F(DnsBpfTest, Response_AAAA_SingleRecord) {
+  std::array<uint8_t, 16> ipv6Addr = {};
+  inet_pton(AF_INET6, "2001:db8::1", ipv6Addr.data());
+  addDnsRecord("google.com", {}, {ipv6Addr});
+  auto pkt = buildDnsQueryPacket("google.com", kDnsQueryTypeAAAA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("google.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+// --- Multiple records tests ---
+
+TEST_F(DnsBpfTest, Response_A_MultipleRecords) {
+  uint32_t ip1 = htonl(0xC0A80001);
+  uint32_t ip2 = htonl(0xC0A80002);
+  addDnsRecord("example.com", {ip1, ip2}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("example.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      2,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, Response_AAAA_MultipleRecords) {
+  std::array<uint8_t, 16> ipv6Addr1 = {};
+  std::array<uint8_t, 16> ipv6Addr2 = {};
+  inet_pton(AF_INET6, "2001:db8::1", ipv6Addr1.data());
+  inet_pton(AF_INET6, "2001:db8::2", ipv6Addr2.data());
+  addDnsRecord("facebook.com", {}, {ipv6Addr1, ipv6Addr2});
+  auto pkt = buildDnsQueryPacket("facebook.com", kDnsQueryTypeAAAA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("facebook.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      2,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+// --- Per-name TTL ---
+
+TEST_F(DnsBpfTest, Response_A_RecordTtl) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {}, 30);
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  // The answer's TTL follows its name pointer, type and class.
+  size_t ttlOff = kDnsOff + kDnsHeaderSize +
+      encodeDnsName("example.com").size() + kDnsQueryInfoSize + 6;
+  ASSERT_GE(result.data_out.size(), ttlOff + 4);
+  uint32_t ttl;
+  memcpy(&ttl, result.data_out.data() + ttlOff, 4);
+  EXPECT_EQ(ntohl(ttl), 30u);
+}
+
+// --- Known names without records of the asked type ---
+
+TEST_F(DnsBpfTest, Response_AAAA_NoData) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeAAAA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("example.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      0,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, Response_A_NoData) {
+  std::array<uint8_t, 16> ipv6Addr = {};
+  inet_pton(AF_INET6, "2001:db8::1", ipv6Addr.data());
+  addDnsRecord("facebook.com", {}, {ipv6Addr});
+  auto pkt = buildDnsQueryPacket("facebook.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("facebook.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      0,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+// --- Response shorter than the query ---
+
+TEST_F(DnsBpfTest, Response_A_ShorterThanQuery) {
+  // 100 bytes of EDNS padding make the query 99 bytes longer than the reply.
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 100);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("example.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+  EXPECT_EQ(
+      result.data_out.size(),
+      kDnsOff + kDnsHeaderSize + dnsName.size() + kDnsQueryInfoSize +
+          kAnswerV4Size);
+}
+
+TEST_F(DnsBpfTest, Response_A_ShorterThanQueryByResizeLimit) {
+  // 0x1000 bytes of EDNS padding make the query 0xfff bytes longer than the
+  // reply, the most that TC can shrink a packet by.
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 0x1000);
+  auto result = runXdp(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(result.data_out.size(), pkt.size() - 0xfff);
+
+  auto dnsName = encodeDnsName("example.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+}
+
+TEST_F(DnsBpfTest, PassThrough_QueryFarLongerThanReply) {
+  // TC cannot shrink a packet by more than 0xfff bytes, so neither program
+  // answers a query that much longer than its reply.
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 0x1001);
+  auto result = runXdp(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+// --- UDP checksum ---
+
+TEST_F(DnsBpfTest, Response_ZeroUdpChecksumSentAsAllOnes) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  ASSERT_EQ(result.retval, XDP_TX);
+
+  // The reply echoes the transaction ID, so adding the reply's checksum to the
+  // ID (in ones' complement) makes the next reply's checksum compute to 0.
+  const size_t checkOff = kUdpOff + offsetof(struct udphdr, check);
+  const uint32_t sum =
+      readU16(pkt, kDnsOff) + readU16(result.data_out, checkOff);
+  const uint16_t transId =
+      htons(static_cast<uint16_t>((sum & 0xffff) + (sum >> 16)));
+  memcpy(pkt.data() + kDnsOff, &transId, sizeof(transId));
+  result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(readU16(result.data_out, checkOff), 0xffff);
+}
+
+// --- IPv4 ---
+
+TEST_F(DnsBpfTest, Response_A_Ipv4) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = toIpv4(buildDnsQueryPacket("example.com", kDnsQueryTypeA));
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("example.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()),
+      sizeof(struct iphdr));
+  verifyIpv4Header(pkt, result.data_out);
+}
+
+TEST_F(DnsBpfTest, Response_AAAA_Ipv4) {
+  std::array<uint8_t, 16> ipv6Addr1 = {};
+  std::array<uint8_t, 16> ipv6Addr2 = {};
+  inet_pton(AF_INET6, "2001:db8::1", ipv6Addr1.data());
+  inet_pton(AF_INET6, "2001:db8::2", ipv6Addr2.data());
+  addDnsRecord("facebook.com", {}, {ipv6Addr1, ipv6Addr2});
+  auto pkt = toIpv4(buildDnsQueryPacket("facebook.com", kDnsQueryTypeAAAA));
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("facebook.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      2,
+      static_cast<uint32_t>(dnsName.size()),
+      sizeof(struct iphdr));
+  verifyIpv4Header(pkt, result.data_out);
+}
+
+TEST_F(DnsBpfTest, PassThrough_Ipv4OptionsAndFragments) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto withOptions = toIpv4(buildDnsQueryPacket("example.com", kDnsQueryTypeA));
+  withOptions[sizeof(struct ethhdr)] = 0x46; // version 4, IHL 6
+  EXPECT_EQ(runProgram(withOptions).retval, XDP_PASS);
+
+  auto fragment = toIpv4(buildDnsQueryPacket("example.com", kDnsQueryTypeA));
+  reinterpret_cast<struct iphdr*>(fragment.data() + sizeof(struct ethhdr))
+      ->frag_off = htons(0x2000); // More Fragments
+  EXPECT_EQ(runProgram(fragment).retval, XDP_PASS);
+}
+
+// --- Answer counters ---
+
+TEST_F(DnsBpfTest, Stats_CountRepliesPerType) {
+  // DNS_QUERY_STATS_V4_KEY and DNS_QUERY_STATS_V6_KEY
+  constexpr uint32_t v4Key = 0;
+  constexpr uint32_t v6Key = 1;
+  const int nrCpus = libbpf_num_possible_cpus();
+  ASSERT_GT(nrCpus, 0);
+  const int statsFd = bpf_map__fd(skel_->maps.dns_stats);
+  // Each CPU starts at 2^32 - 1, so its next reply carries into the upper half.
+  constexpr uint64_t start = 0xffffffff;
+  std::vector<uint64_t> perCpu(nrCpus, start);
+  for (const uint32_t key : {v4Key, v6Key}) {
+    ASSERT_EQ(bpf_map_update_elem(statsFd, &key, perCpu.data(), BPF_ANY), 0);
+  }
+  std::array<uint8_t, 16> ipv6Addr = {};
+  inet_pton(AF_INET6, "2001:db8::1", ipv6Addr.data());
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {ipv6Addr});
+
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_TX);
+  pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeAAAA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_TX);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_TX);
+  pkt = buildDnsQueryPacket("unknown.com", kDnsQueryTypeA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_PASS);
+
+  const auto total = [&](uint32_t key) {
+    EXPECT_EQ(bpf_map_lookup_elem(statsFd, &key, perCpu.data()), 0);
+    uint64_t sum = 0;
+    for (const uint64_t value : perCpu) {
+      sum += value;
+    }
+    return sum;
+  };
+  // Each query ran through every loaded program, and they share dns_stats.
+  const uint64_t programs = tcSkel_ ? 2 : 1;
+  EXPECT_EQ(total(v4Key), nrCpus * start + programs);
+  EXPECT_EQ(total(v6Key), nrCpus * start + 2 * programs);
+}
+
+// --- Address/port swapping verification ---
+
+TEST_F(DnsBpfTest, Response_VerifySwappedAddresses) {
+  uint32_t ip = htonl(0xC0A80001);
+  addDnsRecord("google.com", {ip}, {});
+  auto pkt = buildDnsQueryPacket("google.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+  verifySwappedAddresses(pkt, result.data_out);
+}
+
+// --- DNS header fields verification ---
+
+TEST_F(DnsBpfTest, Response_VerifyDNSFields) {
+  uint32_t ip = htonl(0x0A000001);
+  addDnsRecord("apple.com", {ip}, {});
+  auto pkt = buildDnsQueryPacket("apple.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  auto dnsName = encodeDnsName("apple.com");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+
+  // Verify non-zero UDP checksum
+  const auto* respUdp =
+      reinterpret_cast<const struct udphdr*>(result.data_out.data() + kUdpOff);
+  EXPECT_NE(respUdp->check, 0) << "UDP checksum should be non-zero";
+}
+
+// --- Header flags and class ---
+
+TEST_F(DnsBpfTest, Response_AuthoritativeCopiesRecursionDesired) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  // dig's default flags; only RD is echoed, as CoreDNS does.
+  writeU16(pkt, kDnsFlagsOff, kDnsFlagRD | kDnsFlagAD);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(
+      readU16(result.data_out, kDnsFlagsOff),
+      kDnsFlagQR | kDnsFlagAA | kDnsFlagRD);
+
+  writeU16(pkt, kDnsFlagsOff, 0);
+  result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(readU16(result.data_out, kDnsFlagsOff), kDnsFlagQR | kDnsFlagAA);
+}
+
+TEST_F(DnsBpfTest, PassThrough_Response) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  writeU16(pkt, kDnsFlagsOff, kDnsFlagQR);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+TEST_F(DnsBpfTest, PassThrough_NonQueryOpcode) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  // Each bit of the 4-bit opcode field
+  for (const int opcode : {1, 2, 4, 8}) {
+    writeU16(
+        pkt, kDnsFlagsOff, static_cast<uint16_t>(opcode << kDnsOpcodeShift));
+    auto result = runProgram(pkt);
+    EXPECT_EQ(result.retval, XDP_PASS) << "opcode " << opcode;
+    EXPECT_EQ(result.data_out, pkt) << "opcode " << opcode;
+  }
+}
+
+TEST_F(DnsBpfTest, PassThrough_ClassChaos) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  writeDnsQueryInfo(
+      pkt,
+      kDnsOff + kDnsHeaderSize + encodeDnsName("example.com").size(),
+      kDnsQueryTypeA,
+      kDnsClassCH);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+// --- Answer expiry ---
+
+TEST_F(DnsBpfTest, Response_ExpiryOff) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  setExpiresNs(0);
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_TX);
+}
+
+TEST_F(DnsBpfTest, Response_BeforeExpiry) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  setExpiresNs(monotonicNs() + 60 * kNsPerSec);
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_TX);
+}
+
+TEST_F(DnsBpfTest, PassThrough_AfterExpiry) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  setExpiresNs(monotonicNs() - kNsPerSec);
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+// --- DNS server filter ---
+
+TEST_F(DnsBpfTest, Response_ListedServer) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  filterServers({"fd00::2", "::ffff:10.0.0.2"});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_TX);
+  EXPECT_EQ(runProgram(toIpv4(pkt)).retval, XDP_TX);
+}
+
+TEST_F(DnsBpfTest, PassThrough_UnlistedServer) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  // The queries' source addresses, which must not count as a match
+  filterServers({"fd00::1", "::ffff:10.0.0.1"});
+  const auto ipv6 = buildDnsQueryPacket("example.com", kDnsQueryTypeA);
+  for (const auto& pkt : {ipv6, toIpv4(ipv6)}) {
+    auto result = runProgram(pkt);
+    EXPECT_EQ(result.retval, XDP_PASS);
+    EXPECT_EQ(result.data_out, pkt);
+  }
+}

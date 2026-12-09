@@ -1,0 +1,530 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This software may be used and distributed according to the terms of the
+ * GNU General Public License version 2.
+ */
+
+#pragma once
+
+#include <linux/in.h>
+#include <linux/in6.h>
+
+#include "bpfdns/dns.maps.h"
+#include "bpfdns/dns.types.h"
+
+#ifdef __XDP__
+#define GET_DATA_PTR(ctx) ((struct xdp_md*)(ctx))
+#define GET_PKT_LEN(pkt) bpf_xdp_get_buff_len((struct xdp_md*)(pkt))
+#define ADJUST_PKT_LEN(pkt, diff_len, hdrs_len) \
+  xdp_adjust_len((struct xdp_md*)(pkt), diff_len, hdrs_len)
+#define GET_PKT_DYNPTR(pkt, ...) \
+  bpf_dynptr_from_xdp((struct xdp_md*)(pkt), ##__VA_ARGS__)
+#define DYNPTR_WRITE_FLAGS 0
+#define RESULT_SKIP XDP_PASS
+#define RESULT_DROP XDP_DROP
+#define RESULT_REPLY XDP_TX
+#else
+#define GET_DATA_PTR(ctx) ((struct __sk_buff*)(ctx))
+#define GET_PKT_LEN(pkt) (((struct __sk_buff*)(pkt))->len)
+#define ADJUST_PKT_LEN(pkt, diff_len, hdrs_len) \
+  bpf_skb_adjust_room(                          \
+      (struct __sk_buff*)(pkt),                 \
+      diff_len,                                 \
+      BPF_ADJ_ROOM_NET,                         \
+      BPF_F_ADJ_ROOM_FIXED_GSO)
+#define GET_PKT_DYNPTR(pkt, ...) \
+  bpf_dynptr_from_skb((struct __sk_buff*)(pkt), ##__VA_ARGS__)
+#define DYNPTR_WRITE_FLAGS BPF_F_RECOMPUTE_CSUM | BPF_F_INVALIDATE_HASH
+#define RESULT_SKIP TC_ACT_UNSPEC
+#define RESULT_DROP TC_ACT_SHOT
+#define RESULT_REPLY TC_ACT_REDIRECT
+#endif
+
+// Off by default: any sender could fill the shared trace buffer with malformed
+// queries, and bpf_printk() needs CAP_PERFMON.
+#ifdef BPFDNS_DEBUG
+#define LOG_ERROR(fmt, ...) bpf_printk("[BPF-DNS][ERROR] " fmt, ##__VA_ARGS__)
+#else
+#define LOG_ERROR(fmt, ...)
+#endif
+
+#define DNS_RESPONSE_FLAG (1 << 15)
+#define DNS_OPCODE_MASK (0xf << 11)
+#define DNS_AUTHORITATIVE_FLAG (1 << 10)
+#define DNS_RECURSION_DESIRED_FLAG (1 << 8)
+
+extern int bpf_dynptr_from_skb(
+    struct __sk_buff* skb,
+    __u64 flags,
+    struct bpf_dynptr* ptr__uninit) __ksym __weak;
+
+extern int bpf_dynptr_from_xdp(
+    struct xdp_md* xdp,
+    __u64 flags,
+    struct bpf_dynptr* ptr__uninit) __ksym __weak;
+
+static __always_inline void swap_ipv6(
+    struct ipv6hdr* ip6h,
+    __u32 new_payload_len) {
+  for (int i = 0; i < 4; i++) {
+    __u32 tmp;
+    tmp = ip6h->daddr.s6_addr32[i];
+    ip6h->daddr.s6_addr32[i] = ip6h->saddr.s6_addr32[i];
+    ip6h->saddr.s6_addr32[i] = tmp;
+  }
+  ip6h->payload_len = bpf_htons(new_payload_len);
+}
+
+static __always_inline void swap_ipv4(
+    struct iphdr* iph,
+    __u32 new_payload_len) {
+  __be32 tmp = iph->daddr;
+  iph->daddr = iph->saddr;
+  iph->saddr = tmp;
+  iph->tot_len = bpf_htons(sizeof(*iph) + new_payload_len);
+  iph->check = 0;
+  iph->check = csum_fold(bpf_csum_diff(NULL, 0, (__be32*)iph, sizeof(*iph), 0));
+}
+
+static __always_inline void swap_mac(struct ethhdr* eth) {
+  for (int i = 0; i < 6; i++) {
+    __u8 tmp;
+    tmp = eth->h_source[i];
+    eth->h_source[i] = eth->h_dest[i];
+    eth->h_dest[i] = tmp;
+  }
+}
+
+static __always_inline void swap_udp(
+    struct udphdr* udp,
+    __u32 new_payload_len) {
+  __u16 tmp = udp->source;
+  udp->source = udp->dest;
+  udp->dest = tmp;
+  udp->len = bpf_htons(new_payload_len);
+  udp->check = 0;
+}
+
+static __always_inline bool is_dns_packet(struct udphdr* uh) {
+  return uh->dest == bpf_htons(53);
+}
+
+static __always_inline bool answers_expired(void) {
+  __u32 zero = 0;
+  struct dns_config* config = bpf_map_lookup_elem(&dns_config, &zero);
+  if (!config)
+    return true;
+  __u64 expires_ns = config->expires_ns;
+  return expires_ns && bpf_ktime_get_ns() > expires_ns;
+}
+
+static __always_inline bool
+server_filtered_out(struct iphdr* iph, struct ipv6hdr* ip6h, __u32 l3_len) {
+  __u32 zero = 0;
+  struct dns_config* config = bpf_map_lookup_elem(&dns_config, &zero);
+  if (!config)
+    return true;
+  if (!config->filter_servers)
+    return false;
+  struct in6_addr server = {};
+  if (l3_len == sizeof(struct ipv6hdr)) {
+    server = ip6h->daddr;
+  } else {
+    server.s6_addr32[2] = bpf_htonl(0xffff);
+    server.s6_addr32[3] = iph->daddr;
+  }
+  return !bpf_map_lookup_elem(&dns_servers, &server);
+}
+
+static __always_inline __u16 get_dns_query_type(
+    struct dns_query_response_head* dns_head,
+    struct domain_info* domain_info) {
+  if (dns_head->h.qdcount != bpf_htons(1))
+    return 0;
+  if (dns_head->h.flags & bpf_htons(DNS_RESPONSE_FLAG | DNS_OPCODE_MASK) ||
+      domain_info->class != bpf_htons(DNS_CLASS_IN))
+    return 0;
+  __u16 type = bpf_ntohs(domain_info->type);
+  if (type != DNS_QUERY_TYPE_A && type != DNS_QUERY_TYPE_AAAA)
+    return 0;
+  return type;
+}
+
+static __always_inline __u32 get_dns_name_len(void* ctx, __u32 dname_off) {
+  void* data = (void*)(long)GET_DATA_PTR(ctx)->data;
+  void* data_end = (void*)(long)GET_DATA_PTR(ctx)->data_end;
+  __u8* nptr = (void*)data + dname_off;
+  __u32 name_len = 0;
+  for (__u32 i = 0; i < MAX_SUPPORTED_FQDN_LEN; i++) {
+    if (nptr >= data_end) {
+      return 0;
+    }
+    if (*nptr == 0) {
+      break;
+    }
+    name_len += *nptr + 1;
+    nptr += *nptr + 1;
+  }
+  return name_len + 1;
+}
+
+static __always_inline void set_dns_head_fields(
+    struct dns_query_response_head* dns_head,
+    __u32 answers_cnt) {
+  dns_head->h.flags = bpf_htons(DNS_RESPONSE_FLAG | DNS_AUTHORITATIVE_FLAG) |
+      (dns_head->h.flags & bpf_htons(DNS_RECURSION_DESIRED_FLAG));
+  dns_head->h.qdcount = bpf_htons(1);
+  dns_head->h.ancount = bpf_htons(answers_cnt);
+  dns_head->h.nscount = 0;
+  dns_head->h.arcount = 0;
+}
+
+static __always_inline void set_dns_tail_v4_fields(
+    struct answer_v4* ans,
+    __u32 ttl) {
+  ans->pointer = bpf_htons(0xc00c);
+  ans->type = bpf_htons(DNS_QUERY_TYPE_A);
+  ans->class = bpf_htons(1);
+  ans->ttl = bpf_htonl(ttl);
+  ans->datalen = bpf_htons(4);
+}
+
+static __always_inline void set_dns_tail_v6_fields(
+    struct answer_v6* ans,
+    __u32 ttl) {
+  ans->pointer = bpf_htons(0xc00c);
+  ans->type = bpf_htons(DNS_QUERY_TYPE_AAAA);
+  ans->class = bpf_htons(1);
+  ans->ttl = bpf_htonl(ttl);
+  ans->datalen = bpf_htons(16);
+}
+
+static __always_inline int parse_dns_query(
+    void* ctx,
+    struct bpf_dynptr* dptr,
+    char* dns_name,
+    __u32* dname_len_out,
+    struct dns_query_response_head* dns_head,
+    struct domain_info* query_info,
+    __u32 trans_off) {
+  const __u32 dname_off = trans_off + sizeof(struct dns_query_response_head);
+  int err = GET_PKT_DYNPTR(ctx, 0, dptr);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_from_skb err %d\n", err);
+    return -1;
+  }
+
+  __u32 dname_len = get_dns_name_len(ctx, dname_off);
+  if (dname_len >= MAX_SUPPORTED_FQDN_LEN || dname_len == 0)
+    return -1;
+  // A no-op that gives every name length the same bounds, so the verifier
+  // checks the code below once instead of once per number of labels.
+  barrier_var(dname_len);
+  dname_len &= MAX_SUPPORTED_FQDN_LEN - 1;
+
+  err = bpf_dynptr_read(dns_name, dname_len, dptr, dname_off, 0);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_read err %d\n", err);
+    return -1;
+  }
+
+  err = bpf_dynptr_read(
+      dns_head, sizeof(struct dns_query_response_head), dptr, trans_off, 0);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_read err %d\n", err);
+    return -1;
+  }
+
+  err = bpf_dynptr_read(
+      query_info,
+      sizeof(struct domain_info),
+      dptr,
+      trans_off + sizeof(struct dns_query_response_head) + dname_len,
+      0);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_read err %d\n", err);
+    return -1;
+  }
+
+  *dname_len_out = dname_len;
+  return 0;
+}
+
+static __always_inline bool build_v4_response(
+    struct dns_record* record,
+    struct dns_query_response_tail_v4* dns_tail,
+    __u32* records_cnt,
+    __u32* tail_size) {
+  for (__u32 i = 0; i < record->a_count; i++) {
+    if (i >= MAX_RECORDS)
+      break;
+    set_dns_tail_v4_fields(&dns_tail->ans[i], record->ttl);
+    dns_tail->ans[i].address = record->a_records[i];
+  }
+  dns_tail->padding = 0;
+  *records_cnt = record->a_count;
+  *tail_size =
+      sizeof(struct domain_info) + sizeof(struct answer_v4) * record->a_count;
+  return *tail_size <= sizeof(struct dns_query_response_tail_v4);
+}
+
+static __always_inline bool build_v6_response(
+    struct dns_record* record,
+    struct dns_query_response_tail_v6* dns_tail_v6,
+    __u32* records_cnt,
+    __u32* tail_size) {
+  for (__u32 i = 0; i < record->aaaa_count; i++) {
+    if (i >= MAX_RECORDS)
+      break;
+    set_dns_tail_v6_fields(&dns_tail_v6->ans[i], record->ttl);
+    __builtin_memcpy(
+        dns_tail_v6->ans[i].address,
+        record->aaaa_records[i],
+        sizeof(dns_tail_v6->ans[i].address));
+  }
+  dns_tail_v6->padding = 0;
+  *records_cnt = record->aaaa_count;
+  *tail_size = sizeof(struct domain_info) +
+      sizeof(struct answer_v6) * record->aaaa_count;
+  return *tail_size <= sizeof(struct dns_query_response_tail_v6);
+}
+
+static __always_inline void compute_udp_checksum(
+    struct dns_query_response_head* dns_head,
+    char* dns_name,
+    __u32 dname_len,
+    void* tail_ptr,
+    __u32 dns_tail_size,
+    void* addrs,
+    __u32 addrs_len) {
+  __s32 csum = 0;
+  // Re-assert bound for the BPF verifier: it may lose track of dname_len's
+  // upper bound through pointer stores/loads across inlined functions.
+  __u32 aligned_dname_len = CSUM_ALIGN4(dname_len);
+  if (aligned_dname_len > MAX_SUPPORTED_FQDN_LEN)
+    return;
+  CSUM_DIFF_ADD(&dns_head->udp, sizeof(dns_head->udp));
+  CSUM_DIFF_ADD(&dns_head->h, sizeof(dns_head->h));
+  CSUM_DIFF_ADD(dns_name, aligned_dname_len);
+  // The tail starts right after the name, at an odd offset when dname_len is
+  // odd; rotate its sum onto the 16-bit word boundary before adding it.
+  __u32 tail_csum = bpf_csum_diff(NULL, 0, (__be32*)tail_ptr, dns_tail_size, 0);
+  if (dname_len & 1)
+    tail_csum = (tail_csum >> 8) | (tail_csum << 24);
+  csum = csum_add(csum, tail_csum);
+  CSUM_DIFF_ADD(addrs, addrs_len);
+  __u32 dns_len = (__u32)bpf_htonl((__u32)bpf_ntohs(dns_head->udp.len));
+  CSUM_DIFF_ADD(&dns_len, sizeof(__u32));
+  __u32 proto_udp = (__u32)bpf_htonl(IPPROTO_UDP);
+  CSUM_DIFF_ADD(&proto_udp, sizeof(proto_udp));
+  __u16 check = csum_fold((__wsum)csum);
+  // 0 means "no checksum", which IPv6 receivers drop; RFC 768 sends 0xffff.
+  dns_head->udp.check = check ? check : 0xffff;
+}
+
+#ifdef __XDP__
+// XDP guarantees headroom but not tailroom, so grow at the head and move the
+// Ethernet and IP headers there; the caller rewrites everything after them.
+static __always_inline int
+xdp_adjust_len(struct xdp_md* ctx, __s32 diff_len, __u32 hdrs_len) {
+  __u8 hdrs[sizeof(struct ethhdr) + sizeof(struct ipv6hdr)];
+  if (diff_len <= 0)
+    return bpf_xdp_adjust_tail(ctx, diff_len);
+  if (hdrs_len > sizeof(hdrs))
+    return -1;
+  int err = bpf_xdp_load_bytes(ctx, 0, hdrs, hdrs_len);
+  if (err)
+    return err;
+  err = bpf_xdp_adjust_head(ctx, -diff_len);
+  if (err)
+    return err;
+  return bpf_xdp_store_bytes(ctx, 0, hdrs, hdrs_len);
+}
+#endif
+
+// The caller has already rewritten the Ethernet and IP headers, so failures
+// drop the packet rather than pass it on.
+static __always_inline int write_response_packet(
+    void* ctx,
+    struct dns_query_response_head* dns_head,
+    char* dns_name,
+    __u32 dname_len,
+    void* tail_ptr,
+    __u32 dns_tail_size,
+    __u32 trans_off) {
+  __u32 new_skb_len = trans_off + sizeof(struct dns_query_response_head) +
+      dname_len + dns_tail_size;
+  __s32 adj = new_skb_len - GET_PKT_LEN(ctx);
+  int err = ADJUST_PKT_LEN(ctx, adj, trans_off);
+  if (err) {
+    LOG_ERROR("bpf_skb_adjust_room err %d\n", err);
+    return RESULT_DROP;
+  }
+
+  struct bpf_dynptr dptr;
+  err = GET_PKT_DYNPTR(ctx, 0, &dptr);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_from_skb err %d\n", err);
+    return RESULT_DROP;
+  }
+
+  err = bpf_dynptr_write(
+      &dptr, trans_off, dns_head, sizeof(*dns_head), DYNPTR_WRITE_FLAGS);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_write dns_head err %d\n", err);
+    return RESULT_DROP;
+  }
+
+  err = bpf_dynptr_write(
+      &dptr,
+      trans_off + sizeof(*dns_head),
+      dns_name,
+      dname_len,
+      DYNPTR_WRITE_FLAGS);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_write dns_name err %d\n", err);
+    return RESULT_DROP;
+  }
+
+  err = bpf_dynptr_write(
+      &dptr,
+      trans_off + sizeof(*dns_head) + dname_len,
+      tail_ptr,
+      dns_tail_size,
+      DYNPTR_WRITE_FLAGS);
+  if (err) {
+    LOG_ERROR("bpf_dynptr_write dns_tail err %d\n", err);
+    return RESULT_DROP;
+  }
+
+  return RESULT_REPLY;
+}
+
+// l3_len is the IPv4 or IPv6 header length, a constant at each call site.
+static __always_inline int process_packet(void* ctx, __u32 l3_len) {
+  const __u32 trans_off = net_off + l3_len;
+  void* data = (void*)(long)GET_DATA_PTR(ctx)->data;
+  void* data_end = (void*)(long)GET_DATA_PTR(ctx)->data_end;
+  struct dns_query_response_head dns_head;
+  bool is_v4_query = false;
+  struct dns_query_response_tail_v4 dns_tail = {};
+  struct dns_query_response_tail_v6 dns_tail_v6 = {};
+  __u32 dns_tail_size = 0;
+  struct bpf_dynptr dptr;
+  struct ethhdr* eth = data;
+  struct ipv6hdr* ip6h = (struct ipv6hdr*)(eth + 1);
+  struct iphdr* iph = (struct iphdr*)(eth + 1);
+  struct udphdr* uh;
+
+  if (eth + 1 > data_end)
+    return RESULT_SKIP;
+  // The reply to a broadcast or multicast frame would come from that address.
+  if (eth->h_dest[0] & 1)
+    return RESULT_SKIP;
+  if (l3_len == sizeof(struct ipv6hdr)) {
+    if (ip6h + 1 > data_end)
+      return RESULT_SKIP;
+    if (ip6h->nexthdr != IPPROTO_UDP)
+      return RESULT_SKIP;
+  } else {
+    // Skip packets with IP options and fragments.
+    if (iph + 1 > data_end)
+      return RESULT_SKIP;
+    if (iph->ihl != 5 || iph->protocol != IPPROTO_UDP ||
+        iph->frag_off & bpf_htons(IPV4_FRAG_MASK))
+      return RESULT_SKIP;
+  }
+  uh = data + trans_off;
+  if (uh + 1 > data_end)
+    return RESULT_SKIP;
+
+  if (!is_dns_packet(uh))
+    return RESULT_SKIP;
+  if (answers_expired())
+    return RESULT_SKIP;
+  if (server_filtered_out(iph, ip6h, l3_len))
+    return RESULT_SKIP;
+
+  __u32 zero = 0;
+  __u64* name_buf = bpf_map_lookup_elem(&dns_name_buf, &zero);
+  if (!name_buf)
+    return RESULT_SKIP;
+  __builtin_memset(name_buf, 0, MAX_SUPPORTED_FQDN_LEN);
+  char* dns_name = (char*)name_buf;
+
+  __u32 dname_len = 0;
+  struct domain_info query_info;
+  if (parse_dns_query(
+          ctx, &dptr, dns_name, &dname_len, &dns_head, &query_info, trans_off))
+    return RESULT_SKIP;
+  // Re-assert bound for the BPF verifier after pointer store/load in
+  // parse_dns_query(). Without this, the verifier loses the dname_len range
+  // established inside parse_dns_query() and rejects dns_name accesses in
+  // bpf_csum_diff and bpf_dynptr_write on 6.13+ kernels.
+  if (dname_len >= MAX_SUPPORTED_FQDN_LEN || dname_len == 0)
+    return RESULT_SKIP;
+
+  struct dns_record* record = bpf_map_lookup_elem(&dns_map, dns_name);
+  if (!record)
+    return RESULT_SKIP;
+
+  __u16 qtype = get_dns_query_type(&dns_head, &query_info);
+  if (!qtype)
+    return RESULT_SKIP;
+
+  __u32 records_cnt;
+  if (qtype == DNS_QUERY_TYPE_A) {
+    dns_tail.info = query_info;
+    if (!build_v4_response(record, &dns_tail, &records_cnt, &dns_tail_size))
+      return RESULT_SKIP;
+    is_v4_query = true;
+  } else if (qtype == DNS_QUERY_TYPE_AAAA) {
+    dns_tail_v6.info = query_info;
+    if (!build_v6_response(record, &dns_tail_v6, &records_cnt, &dns_tail_size))
+      return RESULT_SKIP;
+  } else {
+    return RESULT_SKIP;
+  }
+  set_dns_head_fields(&dns_head, records_cnt);
+
+  __u32 new_payload_len = sizeof(dns_head) + dname_len + dns_tail_size;
+  // bpf_skb_adjust_room() refuses to shrink a packet by more than 0xfff bytes.
+  // Skip such queries in both modes, before any header is rewritten in place.
+  if (GET_PKT_LEN(ctx) > trans_off + new_payload_len + 0xfff)
+    return RESULT_SKIP;
+  swap_mac(eth);
+  if (l3_len == sizeof(struct ipv6hdr))
+    swap_ipv6(ip6h, new_payload_len);
+  else
+    swap_ipv4(iph, new_payload_len);
+  swap_udp(&dns_head.udp, new_payload_len);
+
+  void* tail_ptr = is_v4_query ? (void*)&dns_tail : (void*)&dns_tail_v6;
+  if (l3_len == sizeof(struct ipv6hdr))
+    compute_udp_checksum(
+        &dns_head,
+        dns_name,
+        dname_len,
+        tail_ptr,
+        dns_tail_size,
+        &ip6h->saddr,
+        2 * sizeof(ip6h->saddr));
+  else
+    compute_udp_checksum(
+        &dns_head,
+        dns_name,
+        dname_len,
+        tail_ptr,
+        dns_tail_size,
+        &iph->saddr,
+        2 * sizeof(iph->saddr));
+
+  int result = write_response_packet(
+      ctx, &dns_head, dns_name, dname_len, tail_ptr, dns_tail_size, trans_off);
+
+  if (result == RESULT_REPLY)
+    update_stats(is_v4_query);
+
+  return result;
+}

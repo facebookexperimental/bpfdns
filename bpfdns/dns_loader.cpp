@@ -1,0 +1,1218 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This software may be used and distributed according to the terms of the
+ * GNU General Public License version 2.
+ */
+
+#include <gflags/gflags.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <fmt/format.h>
+#include <linux/ethtool.h>
+#include <linux/magic.h>
+#include <linux/sockios.h>
+#include <net/if.h> // for if_nametoindex
+#include <sched.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include <nlohmann/json.hpp>
+
+#include "bpfdns/dns.shared.h"
+#include "bpfdns/dns.tc.skel.h"
+#include "bpfdns/dns.xdp.skel.h"
+
+namespace {
+constexpr const char* kDnsMapPath = "/sys/fs/bpf/dns_map";
+constexpr const char* kDnsMapStatsPath = "/sys/fs/bpf/dns_stats";
+constexpr const char* kResolvConfPath = "/etc/resolv.conf";
+constexpr auto kLoopPeriod = std::chrono::seconds(5);
+constexpr auto kNodeLoopPeriod = std::chrono::seconds(1);
+constexpr int kNodeLoopsPerStats = 60;
+constexpr auto kNetnsLogPeriod = std::chrono::seconds(60);
+} // namespace
+
+DEFINE_string(attach_point, "tc", "Type of attach point, either tc or xdp");
+
+DEFINE_bool(pin_maps, false, "Pin the maps to the filesystem");
+
+DEFINE_string(map_pin_path, kDnsMapPath, "pinned path for DNS records mapping");
+
+DEFINE_string(stats_pin_path, kDnsMapStatsPath, "pinned path for stats");
+
+DEFINE_string(
+    tc_device_name,
+    "eth0",
+    "Device name to attach to; may be empty with --pin_dir");
+
+DEFINE_string(
+    pin_dir,
+    "",
+    "Run as a node agent that attaches to --netns_device in every network "
+    "namespace in --netns_dir and pins the links under <pin_dir>/links, a "
+    "bpffs directory that only one loader can use at a time");
+
+DEFINE_string(
+    netns_dir,
+    "/run/netns",
+    "Network namespaces to attach to with --pin_dir");
+
+DEFINE_string(
+    netns_device,
+    "eth0",
+    "Device to attach to in each network namespace with --pin_dir");
+
+DEFINE_bool(
+    migrate_pinned_links,
+    false,
+    "In node mode, move pinned links to the current program once it answers");
+
+DEFINE_bool(
+    cleanup_pinned_links,
+    false,
+    "In node mode, unpin stale or redundant links");
+
+DEFINE_string(json_file_path, "", "Path to json file with dns map");
+
+DEFINE_uint32(ttl, 3600, "TTL in seconds of names without a \"ttl\" key");
+
+DEFINE_bool(
+    reload_names,
+    false,
+    "Reload changed JSON and remove stale DNS names");
+
+DEFINE_string(
+    heartbeat_file,
+    "",
+    "Answer only while this file is fresh and the JSON file is loaded; empty "
+    "to always answer");
+
+DEFINE_uint32(
+    heartbeat_max_age_s,
+    30,
+    "Age at which --heartbeat_file turns stale, and how long answers last "
+    "after the last fresh check");
+
+DEFINE_string(
+    dns_servers,
+    "",
+    "Answer only queries sent to these comma-separated addresses, or with "
+    "\"auto\" to the nameservers in /etc/resolv.conf; empty to answer queries "
+    "sent to any address");
+
+namespace {
+
+using DnsKey = std::array<uint8_t, MAX_SUPPORTED_FQDN_LEN>;
+using DnsServerKey = std::array<uint8_t, 16>;
+
+struct DnsEntry {
+  dns_record record;
+  std::string hostname;
+};
+
+struct DnsBpfMaps {
+  int map_fd;
+  int map_stats_fd;
+  int config_fd;
+};
+
+bool node_mode() {
+  return !FLAGS_pin_dir.empty();
+}
+
+std::chrono::seconds loop_period() {
+  return node_mode() ? kNodeLoopPeriod : kLoopPeriod;
+}
+
+std::optional<std::vector<uint8_t>> convert_fqdn(const std::string& fqdn) {
+  std::vector<uint8_t> packet;
+  size_t start = 0, end;
+  while ((end = fqdn.find('.', start)) != std::string::npos) {
+    size_t label_len = end - start;
+    if (label_len > 63) {
+      return std::nullopt;
+    }
+    packet.push_back(static_cast<uint8_t>(label_len));
+    packet.insert(packet.end(), fqdn.begin() + start, fqdn.begin() + end);
+    start = end + 1;
+  }
+  // Last label
+  size_t label_len = fqdn.length() - start;
+  if (label_len > 63) {
+    return std::nullopt;
+  }
+  packet.push_back(static_cast<uint8_t>(label_len));
+  packet.insert(packet.end(), fqdn.begin() + start, fqdn.end());
+  // End with zero byte
+  packet.push_back(0);
+  return packet;
+}
+
+void storeAddress(__u32& record, const in_addr& addr) {
+  record = addr.s_addr;
+}
+
+void storeAddress(__u8 (&record)[16], const in6_addr& addr) {
+  std::copy_n(addr.s6_addr, sizeof(addr.s6_addr), record);
+}
+
+// Not dump() for arrays and objects: it recurses, so a deeply nested value
+// would overflow the stack.
+std::string describeValue(const nlohmann::json& value) {
+  return value.is_structured() ? value.type_name() : value.dump();
+}
+
+template <typename Address, typename Record>
+bool parseRecords(
+    const nlohmann::json& records,
+    const std::string& hostname,
+    const char* type,
+    int family,
+    __u32& count,
+    Record (&addresses)[MAX_RECORDS]) {
+  if (!records.contains(type)) {
+    return true;
+  }
+  if (!records[type].is_array()) {
+    return false;
+  }
+  for (const auto& ip : records[type]) {
+    Address addr{};
+    if (!ip.is_string() ||
+        inet_pton(family, ip.get<std::string>().c_str(), &addr) != 1) {
+      std::cerr << "Invalid " << type << " record for " << hostname << ": "
+                << describeValue(ip) << "\n";
+      return false;
+    }
+    if (count < MAX_RECORDS) {
+      storeAddress(addresses[count++], addr);
+    }
+  }
+  return true;
+}
+
+std::optional<std::string> removeStaleEntries(
+    int map_fd,
+    const std::map<DnsKey, DnsEntry>& desired_entries) {
+  std::vector<DnsKey> stale_keys;
+  DnsKey key{};
+  int ret = bpf_map_get_next_key(map_fd, nullptr, key.data());
+  while (ret == 0) {
+    if (!desired_entries.count(key)) {
+      stale_keys.push_back(key);
+    }
+    DnsKey next{};
+    ret = bpf_map_get_next_key(map_fd, key.data(), next.data());
+    key = next;
+  }
+  if (errno != ENOENT) {
+    return "Failed to iterate dns_map: " +
+        std::generic_category().message(errno);
+  }
+  for (const auto& stale_key : stale_keys) {
+    if (bpf_map_delete_elem(map_fd, stale_key.data()) != 0 && errno != ENOENT) {
+      return "Failed to delete stale dns_map entry: " +
+          std::generic_category().message(errno);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> load_map_from_json(int map_fd) {
+  if (FLAGS_json_file_path.empty()) {
+    return "No JSON file path specified. Use --json_file_path flag.\n";
+  }
+
+  std::ifstream json_file(FLAGS_json_file_path);
+  if (!json_file) {
+    return "Failed to read JSON file: " + FLAGS_json_file_path + "\n";
+  }
+  // Parse JSON
+  nlohmann::json parsed_json;
+  try {
+    parsed_json = nlohmann::json::parse(json_file);
+  } catch (const std::exception& ex) {
+    return "JSON parse error: " + std::string(ex.what()) + "\n";
+  }
+  if (!parsed_json.is_object()) {
+    return "Top-level JSON must be an object\n";
+  }
+  std::map<DnsKey, DnsEntry> desired_entries;
+  for (const auto& item : parsed_json.items()) {
+    const std::string& hostname = item.key();
+    const nlohmann::json& records_obj = item.value();
+    if (!records_obj.is_object()) {
+      return "Value for hostname " + hostname + " is not an object";
+    }
+    for (const auto& field : records_obj.items()) {
+      const std::string& key = field.key();
+      if (key != "A" && key != "AAAA" && key != "ttl") {
+        return fmt::format(
+            "Unknown key \"{}\" for hostname {} (expected A, AAAA or ttl)\n",
+            key,
+            hostname);
+      }
+    }
+    struct dns_record dns_records = {};
+    dns_records.ttl = FLAGS_ttl;
+    if (records_obj.contains("ttl")) {
+      const auto& ttl = records_obj["ttl"];
+      if (!ttl.is_number_unsigned() || ttl.get<uint64_t>() > INT32_MAX) {
+        return "Invalid ttl for hostname " + hostname + ": " +
+            describeValue(ttl);
+      }
+      dns_records.ttl = ttl.get<uint32_t>();
+    }
+    for (const auto* type : {"A", "AAAA"}) {
+      if (records_obj.contains(type) && records_obj[type].is_array() &&
+          records_obj[type].size() > MAX_RECORDS) {
+        return fmt::format(
+            "More than {} {} records for {}\n", MAX_RECORDS, type, hostname);
+      }
+    }
+    if (!parseRecords<in_addr>(
+            records_obj,
+            hostname,
+            "A",
+            AF_INET,
+            dns_records.a_count,
+            dns_records.a_records) ||
+        !parseRecords<in6_addr>(
+            records_obj,
+            hostname,
+            "AAAA",
+            AF_INET6,
+            dns_records.aaaa_count,
+            dns_records.aaaa_records)) {
+      return "Invalid A/AAAA records for hostname " + hostname;
+    }
+
+    if (hostname.empty() || hostname.front() == '.' ||
+        hostname.find("..") != std::string::npos) {
+      return fmt::format("Invalid DNS name: \"{}\"\n", hostname);
+    }
+    const auto packet = convert_fqdn(hostname);
+    if (!packet.has_value()) {
+      return "Failed to convert FQDN to DNS packet: " + hostname;
+    }
+    DnsKey fqdnVal{};
+    if (packet.value().size() >= fqdnVal.size()) {
+      return "FQDN too long for key: " + hostname;
+    }
+    std::copy(packet->begin(), packet->end(), fqdnVal.begin());
+    if (!desired_entries
+             .insert_or_assign(fqdnVal, DnsEntry{dns_records, hostname})
+             .second) {
+      return fmt::format("Duplicate DNS name: {}\n", hostname);
+    }
+  }
+  if (FLAGS_reload_names) {
+    bpf_map_info info{};
+    uint32_t info_size = sizeof(info);
+    if (bpf_obj_get_info_by_fd(map_fd, &info, &info_size) != 0) {
+      return "Failed to read dns_map capacity: " +
+          std::generic_category().message(errno) + "\n";
+    }
+    if (desired_entries.size() > info.max_entries) {
+      return "Too many DNS names for dns_map; keeping the current names\n";
+    }
+  }
+  for (const auto& [key, entry] : desired_entries) {
+    int ret = bpf_map_update_elem(map_fd, key.data(), &entry.record, BPF_ANY);
+    if (ret != 0 && errno == E2BIG) {
+      if (const auto error = removeStaleEntries(map_fd, desired_entries)) {
+        return error;
+      }
+      ret = bpf_map_update_elem(map_fd, key.data(), &entry.record, BPF_ANY);
+    }
+    if (ret != 0) {
+      return "Failed to update dns_map for hostname " + entry.hostname + ": " +
+          std::generic_category().message(errno);
+    }
+  }
+  return removeStaleEntries(map_fd, desired_entries);
+}
+
+std::optional<std::filesystem::file_time_type> json_file_mtime() {
+  std::error_code ec;
+  const auto mtime = std::filesystem::last_write_time(FLAGS_json_file_path, ec);
+  if (ec) {
+    // In node mode the file may not exist yet.
+    if (!node_mode()) {
+      std::cerr << "Failed to stat JSON file: " << ec.message() << "\n";
+    }
+    return std::nullopt;
+  }
+  return mtime;
+}
+
+// Some load_map_from_json errors end with a newline.
+void print_load_error(const std::string& context, const std::string& error) {
+  std::cerr << context << error
+            << (!error.empty() && error.back() == '\n' ? "" : "\n");
+}
+
+void reload_map_if_changed(
+    int map_fd,
+    std::optional<std::filesystem::file_time_type>& json_mtime,
+    std::optional<std::filesystem::file_time_type>& failed_json_mtime) {
+  if (!FLAGS_reload_names) {
+    return;
+  }
+  const auto mtime = json_file_mtime();
+  // Node mode checks every second, and loading the same file fails the same
+  // way, so it waits for a file that failed to change.
+  if (!mtime || mtime == json_mtime ||
+      (node_mode() && mtime == failed_json_mtime)) {
+    return;
+  }
+  fmt::print("Reloading {}\n", FLAGS_json_file_path);
+  if (const auto error = load_map_from_json(map_fd)) {
+    json_mtime.reset();
+    failed_json_mtime = mtime;
+    print_load_error(
+        node_mode() ? "Failed to reload; waiting for it to change: "
+                    : "Failed to reload; will retry: ",
+        *error);
+    return;
+  }
+  json_mtime = mtime;
+}
+
+std::optional<std::filesystem::file_time_type> file_mtime(
+    const std::string& path) {
+  std::error_code ec;
+  const auto mtime = std::filesystem::last_write_time(path, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  return mtime;
+}
+
+// Answers continue while the heartbeat file was modified within max_age of now
+// (a clock stepped back leaves it in the future) and dns_map holds the JSON
+// file as it is now.
+bool should_extend_answers(
+    std::chrono::seconds max_age,
+    std::filesystem::file_time_type now,
+    const std::optional<std::filesystem::file_time_type>& heartbeat_mtime,
+    const std::optional<std::filesystem::file_time_type>& loaded_json_mtime,
+    const std::optional<std::filesystem::file_time_type>& json_mtime) {
+  return heartbeat_mtime &&
+      std::chrono::abs(now - *heartbeat_mtime) <= max_age &&
+      loaded_json_mtime && loaded_json_mtime == json_mtime;
+}
+
+bool write_config(int config_fd, const dns_config& config) {
+  const uint32_t key = 0;
+  return bpf_map_update_elem(config_fd, &key, &config, BPF_ANY) == 0;
+}
+
+bool set_answers_expiry(int config_fd, uint64_t expires_ns) {
+  const uint32_t key = 0;
+  dns_config config{};
+  if (bpf_map_lookup_elem(config_fd, &key, &config) != 0) {
+    return false;
+  }
+  config.expires_ns = expires_ns;
+  return write_config(config_fd, config);
+}
+
+void extend_answers_if_fresh(
+    int config_fd,
+    const std::optional<std::filesystem::file_time_type>& loaded_json_mtime,
+    bool& extending) {
+  if (FLAGS_heartbeat_file.empty()) {
+    return;
+  }
+  const bool extend = should_extend_answers(
+      std::chrono::seconds(FLAGS_heartbeat_max_age_s),
+      std::filesystem::file_time_type::clock::now(),
+      file_mtime(FLAGS_heartbeat_file),
+      loaded_json_mtime,
+      file_mtime(FLAGS_json_file_path));
+  if (extend != extending) {
+    if (extend) {
+      fmt::print(
+          "Answering: {} is fresh and {} is loaded\n",
+          FLAGS_heartbeat_file,
+          FLAGS_json_file_path);
+    } else {
+      fmt::print(
+          "Answers stop within {}s: {} is stale or {} is not loaded\n",
+          FLAGS_heartbeat_max_age_s,
+          FLAGS_heartbeat_file,
+          FLAGS_json_file_path);
+    }
+    std::fflush(stdout);
+    extending = extend;
+  }
+  if (!extend) {
+    return;
+  }
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  const auto expires = std::chrono::seconds(now.tv_sec) +
+      std::chrono::nanoseconds(now.tv_nsec) +
+      std::chrono::seconds(FLAGS_heartbeat_max_age_s);
+  if (!set_answers_expiry(config_fd, expires.count())) {
+    std::cerr << "Failed to extend answers: "
+              << std::generic_category().message(errno) << "\n";
+  }
+}
+
+DnsServerKey parse_dns_server(const std::string& address) {
+  DnsServerKey key{};
+  if (inet_pton(AF_INET, address.c_str(), key.data() + 12) == 1) {
+    key[10] = 0xff;
+    key[11] = 0xff;
+  } else if (inet_pton(AF_INET6, address.c_str(), key.data()) != 1) {
+    throw std::runtime_error(
+        fmt::format("Invalid DNS server address: \"{}\"", address));
+  }
+  return key;
+}
+
+std::vector<std::string> read_nameservers(const std::string& resolv_conf_path) {
+  std::ifstream resolv_conf(resolv_conf_path);
+  if (!resolv_conf) {
+    throw std::runtime_error("Failed to read " + resolv_conf_path);
+  }
+  std::vector<std::string> nameservers;
+  std::string line;
+  while (std::getline(resolv_conf, line)) {
+    std::istringstream fields(line);
+    std::string keyword;
+    std::string address;
+    if (fields >> keyword && keyword == "nameserver") {
+      fields >> address;
+      nameservers.push_back(address);
+    }
+  }
+  if (nameservers.empty()) {
+    throw std::runtime_error("No nameserver in " + resolv_conf_path);
+  }
+  return nameservers;
+}
+
+std::vector<std::string> split_list(const std::string& list) {
+  std::vector<std::string> items;
+  size_t start = 0, end;
+  while ((end = list.find(',', start)) != std::string::npos) {
+    items.push_back(list.substr(start, end - start));
+    start = end + 1;
+  }
+  items.push_back(list.substr(start));
+  return items;
+}
+
+// The dns_servers keys for --dns_servers; empty to answer queries sent to any
+// address.
+std::set<DnsServerKey> parse_dns_servers(
+    const std::string& list,
+    const std::string& resolv_conf_path) {
+  if (list.empty()) {
+    return {};
+  }
+  const auto addresses =
+      list == "auto" ? read_nameservers(resolv_conf_path) : split_list(list);
+  std::set<DnsServerKey> servers;
+  for (const auto& address : addresses) {
+    servers.insert(parse_dns_server(address));
+  }
+  if (servers.size() > MAX_DNS_SERVERS) {
+    throw std::runtime_error(
+        fmt::format("More than {} DNS servers", MAX_DNS_SERVERS));
+  }
+  return servers;
+}
+
+bool add_dns_servers(int servers_fd, const std::set<DnsServerKey>& servers) {
+  const uint8_t listed = 1;
+  for (const auto& server : servers) {
+    if (bpf_map_update_elem(servers_fd, server.data(), &listed, BPF_ANY) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int get_device_index() {
+  // Attach the BPF program to the TC hook on interface device egress
+  __u32 ifindex = if_nametoindex(FLAGS_tc_device_name.c_str());
+  if (ifindex == 0) {
+    throw std::runtime_error(
+        "Failed to load device index for " + FLAGS_tc_device_name);
+  }
+  return ifindex;
+}
+
+void print_stats(int map_stats_fd) {
+  uint32_t key = 0;
+  int nr_cpus = libbpf_num_possible_cpus();
+  if (nr_cpus <= 0) {
+    std::cout << "Failed to get the number of possible CPUs" << std::endl;
+    return;
+  }
+  std::vector<uint64_t> v4_hits(nr_cpus);
+  std::vector<uint64_t> v6_hits(nr_cpus);
+
+  if (bpf_map_lookup_elem(map_stats_fd, &key, v4_hits.data()) != 0) {
+    std::cout << "Failed to lookup stats map" << std::endl;
+    return;
+  }
+
+  key = 1;
+  if (bpf_map_lookup_elem(map_stats_fd, &key, v6_hits.data()) != 0) {
+    std::cout << "Failed to lookup stats map" << std::endl;
+    return;
+  }
+
+  uint64_t total_v4_hits = 0;
+  for (int i = 0; i < nr_cpus; i++) {
+    total_v4_hits += v4_hits[i];
+  }
+  uint64_t total_v6_hits = 0;
+  for (int i = 0; i < nr_cpus; i++) {
+    total_v6_hits += v6_hits[i];
+  }
+
+  fmt::print("\n{:=^60}\n", "");
+  fmt::print("DNS Statistics\n");
+  fmt::print("{:=^60}\n", "");
+  fmt::print("V4 hosts resolved:     {}\n", total_v4_hits);
+  fmt::print("V6 hosts resolved:     {}\n", total_v6_hits);
+}
+
+std::optional<std::string> pinMaps(
+    struct bpf_map* dns_map,
+    struct bpf_map* stats_map) {
+  int pin_err = bpf_map__set_pin_path(dns_map, FLAGS_map_pin_path.c_str());
+  if (pin_err) {
+    return "pin err for DNS records map " + std::to_string(pin_err);
+  }
+
+  pin_err = bpf_map__set_pin_path(stats_map, FLAGS_stats_pin_path.c_str());
+  if (pin_err) {
+    return "pin err for stats " + std::to_string(pin_err);
+  }
+  return std::nullopt;
+}
+
+struct AttachedProgram {
+  std::shared_ptr<void> skeleton;
+  std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> link;
+  DnsBpfMaps maps;
+  int prog_fd;
+};
+
+template <typename Skel, typename Attach>
+std::optional<AttachedProgram> attachProgram(
+    Skel* (*open)(),
+    int (*load)(Skel*),
+    void (*destroy)(Skel*),
+    const std::set<DnsServerKey>& dns_servers,
+    Attach attach) {
+  const bool attach_device = !node_mode() || !FLAGS_tc_device_name.empty();
+  const auto ifindex = attach_device ? get_device_index() : 0;
+  std::shared_ptr<Skel> skel(open(), destroy);
+  if (!skel) {
+    std::cerr << "Failed to open skeleton\n";
+    return std::nullopt;
+  }
+  if (FLAGS_pin_maps) {
+    const auto maybeErr = pinMaps(skel->maps.dns_map, skel->maps.dns_stats);
+    if (maybeErr) {
+      std::cerr << "Failed to pin maps: " << *maybeErr << "\n";
+      return std::nullopt;
+    }
+  }
+  const auto err = load(skel.get());
+  if (err) {
+    std::cerr << "Failed to load skeleton: " << strerror(-err) << "\n";
+    return std::nullopt;
+  }
+  const DnsBpfMaps maps{
+      bpf_map__fd(skel->maps.dns_map),
+      bpf_map__fd(skel->maps.dns_stats),
+      bpf_map__fd(skel->maps.dns_config),
+  };
+  if (maps.map_fd < 0 || maps.map_stats_fd < 0 || maps.config_fd < 0) {
+    std::cerr << "Failed to find DNS map fds\n";
+    return std::nullopt;
+  }
+  if (!add_dns_servers(bpf_map__fd(skel->maps.dns_servers), dns_servers)) {
+    std::cerr << "Failed to write dns_servers: "
+              << std::generic_category().message(errno) << "\n";
+    return std::nullopt;
+  }
+  dns_config config{};
+  // Already expired, so nothing is answered before the first fresh heartbeat.
+  config.expires_ns = FLAGS_heartbeat_file.empty() ? 0 : 1;
+  config.filter_servers = !dns_servers.empty();
+  if (!write_config(maps.config_fd, config)) {
+    std::cerr << "Failed to write dns_config: "
+              << std::generic_category().message(errno) << "\n";
+    return std::nullopt;
+  }
+  auto* link = attach_device ? attach(skel.get(), ifindex) : nullptr;
+  const auto attachErr = attach_device ? libbpf_get_error(link) : 0;
+  if (attachErr) {
+    std::array<char, 1024> errBuf{};
+    libbpf_strerror(static_cast<int>(attachErr), errBuf.data(), errBuf.size());
+    std::cerr << "Failed to attach BPF program: " << errBuf.data() << "\n";
+    return std::nullopt;
+  }
+  // Each object has a single program.
+  const int prog_fd =
+      bpf_program__fd(bpf_object__next_program(skel->obj, nullptr));
+  return AttachedProgram{
+      std::move(skel),
+      {link, bpf_link__destroy},
+      maps,
+      prog_fd,
+  };
+}
+
+std::optional<AttachedProgram> attach_to_xdp(
+    const std::set<DnsServerKey>& dns_servers) {
+  return attachProgram(
+      dns_xdp_bpf__open,
+      dns_xdp_bpf__load,
+      dns_xdp_bpf__destroy,
+      dns_servers,
+      [](auto* skel, int ifindex) {
+        return bpf_program__attach_xdp(skel->progs.dns_xdp, ifindex);
+      });
+}
+
+std::optional<AttachedProgram> attach_to_tcx(
+    const std::set<DnsServerKey>& dns_servers) {
+  return attachProgram(
+      dns_tc_bpf__open,
+      dns_tc_bpf__load,
+      dns_tc_bpf__destroy,
+      dns_servers,
+      [](auto* skel, int ifindex) {
+        return bpf_program__attach_tcx(skel->progs.tcx_dns, ifindex, nullptr);
+      });
+}
+
+AttachedProgram attach(const std::set<DnsServerKey>& dns_servers) {
+  std::optional<AttachedProgram> result;
+  if (FLAGS_attach_point == "xdp") {
+    result = attach_to_xdp(dns_servers);
+  } else if (FLAGS_attach_point == "tc") {
+    result = attach_to_tcx(dns_servers);
+  } else {
+    throw std::runtime_error(
+        fmt::format(
+            "Unsupported attach point: {}, only tc or xdp supported",
+            FLAGS_attach_point));
+  }
+  if (!result) {
+    throw std::runtime_error(
+        fmt::format("Failed to attach to {}", FLAGS_attach_point));
+  }
+  return std::move(*result);
+}
+
+// Held until the process exits, so that a second loader cannot change the pins.
+int lock_pin_dir() {
+  std::filesystem::create_directories(FLAGS_pin_dir + "/links");
+  const int fd =
+      open(FLAGS_pin_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  struct statfs fs{};
+  if (fd < 0 || fstatfs(fd, &fs) != 0) {
+    throw std::system_error(
+        errno, std::generic_category(), "Failed to open " + FLAGS_pin_dir);
+  }
+  if (fs.f_type != BPF_FS_MAGIC) {
+    throw std::runtime_error(FLAGS_pin_dir + " is not on a bpffs");
+  }
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) {
+      throw std::runtime_error("Another loader is using " + FLAGS_pin_dir);
+    }
+    throw std::system_error(
+        errno, std::generic_category(), "Failed to lock " + FLAGS_pin_dir);
+  }
+  return fd;
+}
+
+// The lock stays on a removed directory, and another loader can lock a new one
+// at the same path, so the loader exits rather than follow the path.
+void check_pin_dir(int pin_dir_fd) {
+  struct stat locked{};
+  struct stat current{};
+  if (fstat(pin_dir_fd, &locked) != 0 ||
+      // NOLINTNEXTLINE(facebook-hte-BadCall-stat)
+      stat(FLAGS_pin_dir.c_str(), &current) != 0 ||
+      locked.st_dev != current.st_dev || locked.st_ino != current.st_ino) {
+    throw std::runtime_error(FLAGS_pin_dir + " was removed or replaced");
+  }
+}
+
+// bpffs rejects names with dots.
+std::string link_pin_name(std::string netns) {
+  std::replace(netns.begin(), netns.end(), '.', '_');
+  return netns;
+}
+
+// The names in a directory, without dotfiles.
+std::set<std::string> list_dir(const std::string& dir) {
+  std::set<std::string> names;
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    auto name = entry.path().filename().string();
+    if (name.front() != '.') {
+      names.insert(std::move(name));
+    }
+  }
+  return names;
+}
+
+std::string with_errno(const std::string& message) {
+  return message + ": " + std::generic_category().message(errno);
+}
+
+// Links are reconciled every second, so the messages about each network
+// namespace are logged only when they change, at most once per kNetnsLogPeriod.
+class NetnsLog {
+ public:
+  bool should_log(
+      const std::string& netns,
+      const std::string& message,
+      std::chrono::steady_clock::time_point now) {
+    const auto it = logged_.find(netns);
+    if (it != logged_.end() &&
+        (it->second.message == message ||
+         now - it->second.time < kNetnsLogPeriod)) {
+      return false;
+    }
+    logged_[netns] = {message, now};
+    return true;
+  }
+
+  void log(
+      const std::string& netns,
+      const std::string& message,
+      std::chrono::steady_clock::time_point now) {
+    if (should_log(netns, message, now)) {
+      std::cerr << message << "\n";
+    }
+  }
+
+  void keep_only(const std::set<std::string>& netns) {
+    for (auto it = logged_.begin(); it != logged_.end();) {
+      it = netns.count(it->first) ? std::next(it) : logged_.erase(it);
+    }
+  }
+
+ private:
+  struct Logged {
+    std::string message;
+    std::chrono::steady_clock::time_point time;
+  };
+  std::map<std::string, Logged> logged_;
+};
+
+struct NodeLinks {
+  int prog_fd = -1;
+  uint32_t prog_id = 0;
+  NetnsLog log;
+  // Links stay on older programs, which may still answer, until this one does.
+  bool answering = false;
+};
+
+uint32_t program_id(int prog_fd) {
+  bpf_prog_info info{};
+  uint32_t info_size = sizeof(info);
+  if (bpf_obj_get_info_by_fd(prog_fd, &info, &info_size) != 0) {
+    throw std::system_error(
+        errno, std::generic_category(), "Failed to read the program ID");
+  }
+  return info.id;
+}
+
+// The driver of a device in the calling thread's network namespace, or why it
+// is unknown.
+std::string device_driver(const std::string& device) {
+  ethtool_drvinfo info{};
+  info.cmd = ETHTOOL_GDRVINFO;
+  ifreq ifr{};
+  device.copy(ifr.ifr_name, sizeof(ifr.ifr_name) - 1);
+  ifr.ifr_data = reinterpret_cast<char*>(&info);
+  const int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) {
+    return with_errno("unknown");
+  }
+  const auto driver = ioctl(sock, SIOCETHTOOL, &ifr) == 0
+      ? std::string(info.driver)
+      : with_errno("unknown");
+  close(sock);
+  return driver;
+}
+
+struct NetnsLink {
+  int fd = -1;
+  // Empty if the device does not exist (yet)
+  std::string error;
+};
+
+// Leaves the calling thread in the network namespace.
+NetnsLink enter_netns_and_link(const std::string& netns_path, int prog_fd) {
+  const auto& device = FLAGS_netns_device;
+  NetnsLink link;
+  const int netns_fd = open(netns_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (netns_fd < 0 || setns(netns_fd, CLONE_NEWNET) != 0) {
+    link.error = with_errno("Failed to enter " + netns_path);
+    if (netns_fd >= 0) {
+      close(netns_fd);
+    }
+    return link;
+  }
+  close(netns_fd);
+  const auto ifindex = if_nametoindex(device.c_str());
+  if (ifindex == 0) {
+    if (errno != ENODEV) {
+      link.error = with_errno(
+          fmt::format("Failed to find {} in {}", device, netns_path));
+    }
+    return link;
+  }
+  // Other devices, such as SR-IOV VFs, keep their links when they move back to
+  // the host.
+  const auto driver = device_driver(device);
+  if (driver != "veth" && driver != "netkit") {
+    link.error = fmt::format(
+        "Not attaching to {} in {}: driver \"{}\" is not veth or netkit",
+        device,
+        netns_path,
+        driver);
+    return link;
+  }
+  bpf_link_create_opts opts{};
+  opts.sz = sizeof(opts);
+  opts.flags = BPF_F_BEFORE;
+  link.fd = bpf_link_create(prog_fd, ifindex, BPF_TCX_EGRESS, &opts);
+  if (link.fd < 0) {
+    link.error = with_errno(
+        fmt::format("Failed to attach to {} in {}", device, netns_path));
+  }
+  return link;
+}
+
+// setns changes only the calling thread, and a thread or fd left in the network
+// namespace would keep its device alive, so a thread enters it only to create
+// the link.
+NetnsLink create_netns_link(const std::string& netns_path, int prog_fd) {
+  NetnsLink link;
+  try {
+    std::thread([&] {
+      link = enter_netns_and_link(netns_path, prog_fd);
+    }).join();
+  } catch (const std::system_error& ex) {
+    link.error = fmt::format(
+        "Failed to start a thread for {}: {}", netns_path, ex.what());
+  }
+  return link;
+}
+
+// rename(2) replaces a pin atomically. The temporary pin is outside links/,
+// where it could collide with the pin of a network namespace.
+std::optional<std::string> pin_link(int link_fd, const std::string& pin) {
+  const auto tmp = FLAGS_pin_dir + "/new_link";
+  unlink(tmp.c_str());
+  if (bpf_obj_pin(link_fd, tmp.c_str()) == 0 &&
+      rename(tmp.c_str(), pin.c_str()) == 0) {
+    return std::nullopt;
+  }
+  auto error = with_errno("Failed to pin " + pin);
+  unlink(tmp.c_str());
+  return error;
+}
+
+void attach_netns(
+    NodeLinks& node,
+    const std::string& netns,
+    const std::string& pin,
+    std::chrono::steady_clock::time_point now) {
+  const auto path = FLAGS_netns_dir + "/" + netns;
+  auto link = create_netns_link(path, node.prog_fd);
+  if (link.fd >= 0) {
+    link.error = pin_link(link.fd, pin).value_or("");
+    close(link.fd);
+  }
+  if (!link.error.empty()) {
+    node.log.log(netns, link.error, now);
+  } else if (link.fd >= 0) {
+    fmt::print("Attached to {} in {}\n", FLAGS_netns_device, path);
+  }
+}
+
+bool unpin_link(
+    NodeLinks& node,
+    const std::string& key,
+    const std::string& pin,
+    const std::string& reason,
+    std::chrono::steady_clock::time_point now) {
+  if (unlink(pin.c_str()) == 0) {
+    fmt::print("Unpinned {}: {}\n", pin, reason);
+    return true;
+  }
+  node.log.log(key, with_errno("Failed to unpin " + pin), now);
+  return false;
+}
+
+// With BPF_F_REPLACE the update fails with EPERM if the program of the link is
+// no longer old_prog_id, so a link that changed meanwhile is retried next loop.
+int move_link(int link_fd, uint32_t old_prog_id, int prog_fd) {
+  const int old_prog_fd = bpf_prog_get_fd_by_id(old_prog_id);
+  if (old_prog_fd < 0) {
+    return errno;
+  }
+  bpf_link_update_opts opts{};
+  opts.sz = sizeof(opts);
+  opts.flags = BPF_F_REPLACE;
+  opts.old_prog_fd = old_prog_fd;
+  const int err = bpf_link_update(link_fd, prog_fd, &opts) == 0 ? 0 : errno;
+  close(old_prog_fd);
+  return err;
+}
+
+// Returns false if the caller should reattach after a successful unpin.
+bool update_link(
+    NodeLinks& node,
+    const std::string& netns,
+    const std::string& pin,
+    int link_fd,
+    std::chrono::steady_clock::time_point now) {
+  const bool migrate = FLAGS_migrate_pinned_links && node.answering;
+  if (!migrate && !FLAGS_cleanup_pinned_links) {
+    return true;
+  }
+  bpf_link_info info{};
+  uint32_t info_size = sizeof(info);
+  if (bpf_obj_get_info_by_fd(link_fd, &info, &info_size) != 0) {
+    node.log.log(netns, with_errno("Failed to read " + pin), now);
+    return true;
+  }
+  if (info.tcx.ifindex == 0) {
+    return !FLAGS_cleanup_pinned_links ||
+        !unpin_link(node, netns, pin, "its device is gone", now);
+  }
+  if (!migrate || info.prog_id == node.prog_id) {
+    return true;
+  }
+  const int err = move_link(link_fd, info.prog_id, node.prog_fd);
+  if (err == 0) {
+    fmt::print("Moved {} to program {}\n", pin, node.prog_id);
+  } else if (FLAGS_cleanup_pinned_links && err == ENOLINK) {
+    unpin_link(node, netns, pin, "its device is gone", now);
+  } else if (FLAGS_cleanup_pinned_links && err == EEXIST) {
+    unpin_link(
+        node,
+        netns,
+        pin,
+        "its device has the program through another link",
+        now);
+  } else {
+    node.log.log(
+        netns,
+        fmt::format(
+            "Failed to move {}: {}", pin, std::generic_category().message(err)),
+        now);
+  }
+  return true;
+}
+
+// The link pins without a network namespace.
+std::vector<std::string> stale_link_pins(
+    const std::set<std::string>& pins,
+    const std::set<std::string>& netns_names) {
+  std::set<std::string> live;
+  for (const auto& netns : netns_names) {
+    live.insert(link_pin_name(netns));
+  }
+  std::vector<std::string> stale;
+  std::set_difference(
+      pins.begin(),
+      pins.end(),
+      live.begin(),
+      live.end(),
+      std::back_inserter(stale));
+  return stale;
+}
+
+void reconcile_links(NodeLinks& node) {
+  const auto now = std::chrono::steady_clock::now();
+  const auto links_dir = FLAGS_pin_dir + "/links";
+  // Taking the snapshot first excludes pins created during this pass.
+  auto pins = FLAGS_cleanup_pinned_links ? list_dir(links_dir)
+                                         : std::set<std::string>{};
+  std::set<std::string> netns_names;
+  try {
+    netns_names = list_dir(FLAGS_netns_dir);
+  } catch (const std::filesystem::filesystem_error& ex) {
+    node.log.log("", ex.what(), now);
+    return;
+  }
+  for (const auto& netns : netns_names) {
+    const auto pin = FLAGS_pin_dir + "/links/" + link_pin_name(netns);
+    const int link_fd = bpf_obj_get(pin.c_str());
+    if (link_fd >= 0) {
+      const bool attached = update_link(node, netns, pin, link_fd, now);
+      close(link_fd);
+      if (!attached) {
+        attach_netns(node, netns, pin, now);
+      }
+    } else if (errno == ENOENT) {
+      attach_netns(node, netns, pin, now);
+    } else {
+      node.log.log(netns, with_errno("Failed to open " + pin), now);
+    }
+  }
+  if (!FLAGS_cleanup_pinned_links) {
+    node.log.keep_only(netns_names);
+    return;
+  }
+  for (const auto& pin : stale_link_pins(pins, netns_names)) {
+    unpin_link(
+        node,
+        pin,
+        fmt::format("{}/{}", links_dir, pin),
+        "its network namespace is gone",
+        now);
+  }
+  pins.insert(netns_names.begin(), netns_names.end());
+  node.log.keep_only(pins);
+}
+
+void increaseMemlockLimit() {
+  const struct rlimit rlim = {RLIM_INFINITY, RLIM_INFINITY};
+  if (setrlimit(RLIMIT_MEMLOCK, &rlim)) {
+    // Kernels since 5.11 charge BPF memory to the memory cgroup instead.
+    std::cerr << "Failed to increase RLIMIT_MEMLOCK: "
+              << std::generic_category().message(errno) << "\n";
+  }
+}
+
+[[noreturn]] void runStatsLoop(
+    const DnsBpfMaps& maps,
+    std::optional<std::filesystem::file_time_type> json_mtime,
+    std::optional<std::filesystem::file_time_type> failed_json_mtime,
+    int pin_dir_fd,
+    NodeLinks& node) {
+  fmt::print("\nDNS BPF Handler is running...\n");
+  bool extending = false;
+  for (uint64_t loop = 0;; loop++) {
+    extend_answers_if_fresh(maps.config_fd, json_mtime, extending);
+    if (node_mode()) {
+      check_pin_dir(pin_dir_fd);
+      node.answering =
+          FLAGS_heartbeat_file.empty() ? json_mtime.has_value() : extending;
+      reconcile_links(node);
+    }
+    if (loop % (node_mode() ? kNodeLoopsPerStats : 1) == 0) {
+      print_stats(maps.map_stats_fd);
+    }
+    // NOLINTNEXTLINE(facebook-hte-BadCall-sleep_for)
+    std::this_thread::sleep_for(loop_period());
+    reload_map_if_changed(maps.map_fd, json_mtime, failed_json_mtime);
+  }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  gflags::ParseCommandLineFlags(&argc, &argv, true);
+  // In containers stdout is a pipe, which would hold back the log for minutes.
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  try {
+    fmt::print("Starting DNS BPF loader >{}<\n", FLAGS_attach_point);
+    if (!FLAGS_heartbeat_file.empty() &&
+        (!FLAGS_reload_names ||
+         std::chrono::seconds(FLAGS_heartbeat_max_age_s) <= loop_period())) {
+      throw std::runtime_error(
+          fmt::format(
+              "--heartbeat_file needs --reload_names and "
+              "--heartbeat_max_age_s above {}",
+              loop_period().count()));
+    }
+    int pin_dir_fd = -1;
+    if (node_mode()) {
+      if (FLAGS_attach_point != "tc" || FLAGS_pin_maps ||
+          FLAGS_json_file_path.empty() || !FLAGS_reload_names) {
+        throw std::runtime_error(
+            "--pin_dir needs --attach_point=tc, --json_file_path and "
+            "--reload_names, without --pin_maps");
+      }
+      pin_dir_fd = lock_pin_dir();
+    }
+    const auto dns_servers =
+        parse_dns_servers(FLAGS_dns_servers, kResolvConfPath);
+    for (const auto& server : dns_servers) {
+      std::array<char, INET6_ADDRSTRLEN> address{};
+      inet_ntop(AF_INET6, server.data(), address.data(), address.size());
+      fmt::print("Answering queries sent to {}\n", address.data());
+    }
+    increaseMemlockLimit();
+    auto program = attach(dns_servers);
+    fmt::print("Loaded and attached to {}\n", FLAGS_attach_point);
+    auto json_mtime = FLAGS_reload_names ? json_file_mtime() : std::nullopt;
+    std::optional<std::filesystem::file_time_type> failed_json_mtime;
+    if (const auto errStr = load_map_from_json(program.maps.map_fd)) {
+      if (!node_mode()) {
+        throw std::runtime_error(
+            fmt::format("Failed to update maps: {}", *errStr));
+      }
+      print_load_error(
+          fmt::format(
+              "Starting without names; waiting for {} to change: ",
+              FLAGS_json_file_path),
+          *errStr);
+      failed_json_mtime = std::exchange(json_mtime, std::nullopt);
+    }
+    NodeLinks node{
+        program.prog_fd,
+        node_mode() && FLAGS_migrate_pinned_links ? program_id(program.prog_fd)
+                                                  : 0,
+        {}};
+    runStatsLoop(program.maps, json_mtime, failed_json_mtime, pin_dir_fd, node);
+  } catch (const std::exception& ex) {
+    std::cerr << ex.what() << "\n";
+    return 1;
+  }
+}

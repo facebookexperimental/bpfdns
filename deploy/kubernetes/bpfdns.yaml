@@ -1,0 +1,196 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bpfdns
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+# Clusters such as GKE admit system-node-critical pods outside kube-system only
+# in namespaces with a quota for that priority class. The limit only has to
+# exceed the number of nodes.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: bpfdns
+  namespace: bpfdns
+spec:
+  hard:
+    pods: "1000000"
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: In
+        values: [system-node-critical]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bpfdns
+  namespace: bpfdns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: bpfdns
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: bpfdns
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: bpfdns
+subjects:
+  - kind: ServiceAccount
+    name: bpfdns
+    namespace: bpfdns
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: bpfdns
+  namespace: bpfdns
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bpfdns
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new loader cannot start while the old one holds the pin directory.
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bpfdns
+    spec:
+      serviceAccountName: bpfdns
+      priorityClassName: system-node-critical
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - operator: Exists
+      # dns_loader keeps its links when it exits and, as PID 1 without a
+      # handler, ignores SIGTERM.
+      terminationGracePeriodSeconds: 1
+      initContainers:
+        - name: bpffs
+          image: bpfdns
+          command:
+            - sh
+            - -c
+            - '[ "$(stat -f -c %T /sys/fs/bpf)" = bpf_fs ] || mount -t bpf -o mode=0700,nosuid,nodev,noexec bpf /sys/fs/bpf'
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+      containers:
+        - name: watcher
+          image: bpfdns
+          command:
+            - service_watcher
+            - --json_file_path=/run/bpfdns/names.json
+            - --heartbeat_file=/run/bpfdns/heartbeat
+            - --ttl=5
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test $(($(date +%s) - $(stat -c %Y /run/bpfdns/heartbeat))) -lt 30
+            periodSeconds: 10
+            failureThreshold: 1
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test $(($(date +%s) - $(stat -c %Y /run/bpfdns/heartbeat))) -lt 30
+            periodSeconds: 10
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            runAsUser: 65534
+            runAsGroup: 65534
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: names
+              mountPath: /run/bpfdns
+        - name: loader
+          image: bpfdns
+          command:
+            - dns_loader
+            - --attach_point=tc
+            - --tc_device_name=
+            - --pin_dir=/sys/fs/bpf/bpfdns
+            - --netns_dir=/host/run/netns
+            - --migrate_pinned_links
+            - --cleanup_pinned_links
+            - --json_file_path=/run/bpfdns/names.json
+            - --reload_names
+            - --heartbeat_file=/run/bpfdns/heartbeat
+            - --dns_servers=auto
+            - --ttl=5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            # The default AppArmor and SELinux profiles deny pinning in bpffs.
+            appArmorProfile:
+              type: Unconfined
+            seLinuxOptions:
+              type: spc_t
+              level: s0
+            capabilities:
+              drop: [ALL]
+              # SYS_ADMIN to enter pod network namespaces and to open the old
+              # program by ID when moving links.
+              add: [BPF, NET_ADMIN, SYS_ADMIN, SYS_RESOURCE]
+          volumeMounts:
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: HostToContainer
+            - name: netns
+              mountPath: /host/run/netns
+              mountPropagation: HostToContainer
+              readOnly: true
+            - name: names
+              mountPath: /run/bpfdns
+      volumes:
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
+        - name: netns
+          hostPath:
+            path: /run/netns
+            type: DirectoryOrCreate
+        - name: names
+          emptyDir: {}

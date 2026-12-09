@@ -1,0 +1,96 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+name: Release
+
+# Weekly tags, vYYYY.MM.DD.NN, do not match.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      # A release created in the web UI gets the manifest added to it; for a
+      # release that has it already, the run fails rather than push a new image.
+      - name: Check the release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets[].name'); then
+            if grep -qx bpfdns.yaml <<< "$assets"; then
+              echo "::error::Release $TAG already has bpfdns.yaml"
+              exit 1
+            fi
+            echo "RELEASE_EXISTS=true" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push the image
+        env:
+          ACTOR: ${{ github.actor }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          SHA: ${{ github.sha }}
+          TOKEN: ${{ github.token }}
+        run: |
+          image=$REGISTRY/${REPOSITORY,,}
+          echo "$TOKEN" | docker login "$REGISTRY" -u "$ACTOR" --password-stdin
+          docker build --platform linux/amd64 -t "$image:$TAG" \
+            --label "org.opencontainers.image.source=$SERVER_URL/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.version=$TAG" \
+            --label org.opencontainers.image.licenses=GPL-2.0-only .
+          docker run --rm "$image:$TAG" sh -c 'dns_loader --version && service_watcher --help'
+          docker push "$image:$TAG"
+          digest=$(docker buildx imagetools inspect "$image:$TAG" --format '{{.Manifest.Digest}}')
+          if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest of $image:$TAG: $digest"
+            exit 1
+          fi
+          echo "IMAGE=$image:$TAG@$digest" >> "$GITHUB_ENV"
+      # The image is built for amd64 only, so the manifest selects amd64 nodes.
+      - name: Pin the image in the manifest
+        run: |
+          sed -e "s|image: bpfdns$|image: $IMAGE|" \
+            -e '\|kubernetes.io/os: linux$|{p;s|os: linux|arch: amd64|;}' \
+            deploy/kubernetes/bpfdns.yaml > bpfdns.yaml
+          if grep 'image:' bpfdns.yaml | grep -vF "image: $IMAGE"; then
+            echo "::error::bpfdns.yaml has images other than $IMAGE"
+            exit 1
+          fi
+          if [ "$(grep -c 'kubernetes.io/arch: amd64$' bpfdns.yaml)" != 1 ]; then
+            echo "::error::bpfdns.yaml does not select amd64 nodes"
+            exit 1
+          fi
+      - name: Create the release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${RELEASE_EXISTS:-}" = true ]; then
+            gh release upload "$TAG" bpfdns.yaml
+          else
+            gh release create "$TAG" bpfdns.yaml --verify-tag --title "$TAG" \
+              --notes "Image: $IMAGE"
+          fi

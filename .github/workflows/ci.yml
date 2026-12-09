@@ -1,0 +1,74 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make clang \
+            linux-tools-generic libbpf-dev g++ libgflags-dev libfmt-dev \
+            nlohmann-json3-dev libgtest-dev
+          echo "BPFTOOL=$(ls /usr/lib/linux-tools/*/bpftool | head -n1)" >> "$GITHUB_ENV"
+      - run: make
+      - run: make check
+      - run: python3 -m unittest bpfdns.k8s.test.service_watcher_test
+      # A skipped test, for example without root, does not fail the run.
+      - name: Run the BPF tests
+        run: |
+          sudo ./build/dns_bpf_test --gtest_output=json:build/dns_bpf_test.json
+          if grep -q '"result": "SKIPPED"' build/dns_bpf_test.json; then
+            echo "::error::Some BPF tests were skipped"
+            exit 1
+          fi
+
+  # clang 14 rejects some C++20 features that newer compilers accept in C++17
+  # mode. Debian 12's own libbpf 1.1 and Linux 6.1 UAPI headers lack TCX.
+  debian-12:
+    runs-on: ubuntu-24.04
+    container: debian:12
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          echo 'deb http://deb.debian.org/debian bookworm-backports main' \
+            > /etc/apt/sources.list.d/backports.list
+          apt-get update
+          apt-get install -y --no-install-recommends make clang \
+            bpftool/bookworm-backports libbpf-dev/bookworm-backports \
+            linux-libc-dev/bookworm-backports \
+            libgflags-dev libfmt-dev nlohmann-json3-dev libgtest-dev
+      - run: make CXX=clang++
+      - run: make check CXX=clang++
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t bpfdns .
+      # Fails if the image lacks a shared library or Python.
+      - run: docker run --rm bpfdns sh -c 'dns_loader --version && service_watcher --help'

@@ -1,0 +1,60 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This software may be used and distributed according to the terms of the
+ * GNU General Public License version 2.
+ */
+
+#pragma once
+
+#include <linux/in6.h>
+
+#include "bpfdns/dns.types.h"
+
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 10000);
+  __type(key, char[MAX_SUPPORTED_FQDN_LEN]);
+  __type(value, struct dns_record);
+} dns_map SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, __u64);
+  __uint(max_entries, 2);
+} dns_stats SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __type(key, __u32);
+  __type(value, struct dns_config);
+  __uint(max_entries, 1);
+} dns_config SEC(".maps");
+
+// Destinations of the queries to answer while dns_config.filter_servers is set,
+// IPv4 addresses as IPv4-mapped IPv6 (::ffff:a.b.c.d)
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, MAX_DNS_SERVERS);
+  __type(key, struct in6_addr);
+  __type(value, __u8);
+} dns_servers SEC(".maps");
+
+// The query name, which doesn't fit on the BPF stack
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, __u64[MAX_SUPPORTED_FQDN_LEN / 8]);
+  __uint(max_entries, 1);
+} dns_name_buf SEC(".maps");
+
+static __always_inline void update_stats(__u32 is_v4_query) {
+  __u32 stats_key =
+      is_v4_query ? DNS_QUERY_STATS_V4_KEY : DNS_QUERY_STATS_V6_KEY;
+
+  __u64* stats_value = bpf_map_lookup_elem(&dns_stats, &stats_key);
+  if (stats_value) {
+    __sync_fetch_and_add(stats_value, 1);
+  }
+}
