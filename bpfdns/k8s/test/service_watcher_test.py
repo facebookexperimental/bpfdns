@@ -739,3 +739,96 @@ class ZoneRecordsTest(unittest.TestCase):
         w = sw.Watcher(parse_args("--cluster_domain=cluster.local"))
         w.state[("ns", "web")] = w.render(web)
         self.assertEqual(w._names(0.0), expected("web"))
+
+
+class HeadlessSrvTest(unittest.TestCase):
+    def names(self, endpoints, domain="cluster.local", family="IPv4"):
+        w = sw.Watcher(parse_args(f"--cluster_domain={domain}", "--zone"))
+        db = eps("ns", "db", "db", endpoints, family)
+        db["ports"] = [{"name": "pg", "port": 5432}]
+        w._set(w.state, ("ns", "db"), w.render(svc("ns", "db", ["None"])))
+        w.slices._set(w.slices.state, ("ns", "db"), w.slices.render(db))
+        return w._names(0.0)
+
+    def test_srv_points_to_endpoint_names(self):
+        v4 = eps(
+            "ns",
+            "db",
+            "db-v4",
+            [
+                {"addresses": ["10.0.0.2"], "hostname": "db-0"},
+                {"addresses": ["10.0.0.3"]},
+                {"addresses": ["10.0.0.4"], "conditions": {"ready": False}},
+            ],
+        )
+        v6 = eps("ns", "db", "db-v6", [{"addresses": ["fd00::2"], "hostname": "db-0"}])
+        v6["addressType"] = "IPv6"
+        for eps_ in (v4, v6):
+            eps_["ports"] = [
+                {"name": "pg", "port": 5432, "protocol": "TCP"},
+                {"port": 9},
+            ]
+        w = sw.Watcher(parse_args("--cluster_domain=cluster.local", "--zone"))
+        w._set(w.state, ("ns", "db"), w.render(svc("ns", "db", ["None"])))
+        for eps_ in (v4, v6):
+            key = ("ns", eps_["metadata"]["name"])
+            w.slices._set(w.slices.state, key, w.slices.render(eps_))
+        names = w._names(0.0)
+        fqdn = "db.ns.svc.cluster.local"
+        self.assertEqual(names[f"10-0-0-3.{fqdn}"], {"A": ["10.0.0.3"], "ttl": 5})
+        self.assertNotIn(f"10-0-0-4.{fqdn}", names)
+        # One record per endpoint name, though db-0 has both families
+        srv = [
+            {"priority": 0, "weight": 50, "port": 5432, "target": f"{host}.{fqdn}"}
+            for host in ("10-0-0-3", "db-0")
+        ]
+        self.assertEqual(names[f"_pg._tcp.{fqdn}"], {"ttl": 5, "SRV": srv})
+        self.assertEqual(
+            [name for name in names if name.startswith("_")], [f"_pg._tcp.{fqdn}"]
+        )
+
+    def test_dashed_ipv6_names(self):
+        endpoints = [{"addresses": ["fd00:10:244:2::"]}, {"addresses": ["fd00::1c"]}]
+        names = self.names(endpoints, family="IPv6")
+        fqdn = "db.ns.svc.cluster.local"
+        # A label cannot end with a dash, so CoreDNS appends a 0.
+        hosts = [f"fd00--1c.{fqdn}", f"fd00-10-244-2--0.{fqdn}"]
+        self.assertEqual(names[hosts[1]], {"AAAA": ["fd00:10:244:2::"], "ttl": 5})
+        srv = [
+            {"priority": 0, "weight": 50, "port": 5432, "target": host}
+            for host in hosts
+        ]
+        self.assertEqual(names[f"_pg._tcp.{fqdn}"], {"ttl": 5, "SRV": srv})
+
+    def test_srv_capped_by_size(self):
+        hosts = [f"db-replica-{i:02}" for i in range(32)]
+        endpoints = [
+            {"addresses": [f"10.0.0.{i + 1}"], "hostname": host}
+            for i, host in enumerate(hosts)
+        ]
+        with self.assertLogs(sw.logger, "WARNING") as logs:
+            names = self.names(endpoints)
+        fqdn = "db.ns.svc.cluster.local"
+        # Each record takes 18 bytes plus 39 for its target in wire format: 17
+        # records fit in 1024 bytes, and 18 do not.
+        srv = [
+            {"priority": 0, "weight": 5, "port": 5432, "target": f"{host}.{fqdn}"}
+            for host in hosts[:17]
+        ]
+        self.assertEqual(names[f"_pg._tcp.{fqdn}"], {"ttl": 5, "SRV": srv})
+        self.assertIn("keeping 17 of 32 SRV records", logs.output[0])
+
+    def test_srv_skips_invalid_targets(self):
+        # The SRV name, _pg._tcp.db.ns.svc.<domain>, has 253 bytes; the target
+        # of db-0 has 249, and that of db-replica-0 257.
+        domain = ".".join(["x" * 63] * 3 + ["x" * 42])
+        endpoints = [
+            {"addresses": ["10.0.0.1"], "hostname": "db-0"},
+            {"addresses": ["10.0.0.2"], "hostname": "db-replica-0"},
+        ]
+        with self.assertLogs(sw.logger, "WARNING") as logs:
+            names = self.names(endpoints, domain)
+        fqdn = f"db.ns.svc.{domain}"
+        srv = [{"priority": 0, "weight": 100, "port": 5432, "target": f"db-0.{fqdn}"}]
+        self.assertEqual(names[f"_pg._tcp.{fqdn}"], {"ttl": 5, "SRV": srv})
+        self.assertIn(f"skipping SRV target db-replica-0.{fqdn}", logs.output[0])
