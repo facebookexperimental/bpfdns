@@ -60,16 +60,16 @@ struct dns_query_response_head {
   struct header h;
 } __attribute__((packed));
 
-struct dns_query_response_tail_v6 {
+// The question and answers of a reply
+struct dns_query_response_tail {
   struct domain_info info;
-  struct answer_v6 ans[MAX_RECORDS];
-  __u32 padding; // we can use it to align csum to 4 bytes
+  union {
+    struct answer_v4 v4[MAX_RECORDS];
+    struct answer_v6 v6[MAX_RECORDS];
+  } ans;
 } __attribute__((packed));
 
-struct dns_query_response_tail_v4 {
-  struct domain_info info;
-  struct answer_v4 ans[MAX_RECORDS];
-  __u32 padding; // we can use it to align csum to 4 bytes
-} __attribute__((packed));
+// The most that a DNS message over UDP may hold without EDNS
+#define DNS_MAX_UDP_SIZE 512
 
 static const __u32 net_off = sizeof(struct ethhdr);

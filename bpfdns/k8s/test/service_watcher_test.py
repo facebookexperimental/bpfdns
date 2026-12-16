@@ -53,7 +53,7 @@ class RenderTest(unittest.TestCase):
             "headless": (["None"], None),
             "invalid": (["10.96.0.1", "fd00::zz"], None),
             "scoped": (["fd00::1%eth0"], None),
-            "three": (["10.96.0.1", "10.96.0.2", "10.96.0.3"], None),
+            "too_many": ([f"10.96.0.{i}" for i in range(1, sw.MAX_RECORDS + 2)], None),
         }
         for name, (ips, records) in cases.items():
             with self.subTest(name):

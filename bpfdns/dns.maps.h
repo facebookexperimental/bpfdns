@@ -50,6 +50,14 @@ struct {
   __uint(max_entries, 2);
 } dns_name_buf SEC(".maps");
 
+// The tail of the reply, which doesn't fit on the BPF stack either
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct dns_query_response_tail);
+  __uint(max_entries, 1);
+} dns_tail_buf SEC(".maps");
+
 static __always_inline void update_stats(__u32 stats_key) {
   __u64* stats_value = bpf_map_lookup_elem(&dns_stats, &stats_key);
   if (stats_value) {

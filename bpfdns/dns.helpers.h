@@ -302,43 +302,81 @@ static __always_inline int parse_dns_query(
   return 0;
 }
 
-static __always_inline bool build_v4_response(
+// Up to max answers, from the address that the transaction ID picks, so that a
+// name with more addresses than fit gets a different subset each time. Global
+// functions, which the verifier checks once, and whose loops take a remainder:
+// comparing with total would fork the verifier's states on every iteration.
+// The barriers keep the compiler from undoing either.
+__attribute__((noinline)) __u32 build_v4_answers(
     struct dns_record* record,
-    struct dns_query_response_tail_v4* dns_tail,
-    __u32* records_cnt,
-    __u32* tail_size) {
-  for (__u32 i = 0; i < record->a_count; i++) {
-    if (i >= MAX_RECORDS)
-      break;
-    set_dns_tail_v4_fields(&dns_tail->ans[i], record->ttl);
-    dns_tail->ans[i].address = record->a_records[i];
+    struct dns_query_response_tail* tail,
+    __u32 max,
+    __u16 trans_id) {
+  if (!record || !tail)
+    return 0;
+  const __u32 total =
+      record->a_count < MAX_RECORDS ? record->a_count : MAX_RECORDS;
+  __u32 count = total < max ? total : max;
+  barrier_var(count);
+  const __u32 start = total ? bpf_ntohs(trans_id) % total : 0;
+  for (__u32 i = 0; i < MAX_RECORDS && i < count; i++) {
+    __u32 idx = start + i;
+    barrier_var(idx);
+    idx %= total;
+    barrier_var(idx);
+    set_dns_tail_v4_fields(&tail->ans.v4[i], record->ttl);
+    tail->ans.v4[i].address = record->a_records[idx & (MAX_RECORDS - 1)];
   }
-  dns_tail->padding = 0;
-  *records_cnt = record->a_count;
-  *tail_size =
-      sizeof(struct domain_info) + sizeof(struct answer_v4) * record->a_count;
-  return *tail_size <= sizeof(struct dns_query_response_tail_v4);
+  return count;
 }
 
-static __always_inline bool build_v6_response(
+__attribute__((noinline)) __u32 build_v6_answers(
     struct dns_record* record,
-    struct dns_query_response_tail_v6* dns_tail_v6,
-    __u32* records_cnt,
-    __u32* tail_size) {
-  for (__u32 i = 0; i < record->aaaa_count; i++) {
-    if (i >= MAX_RECORDS)
-      break;
-    set_dns_tail_v6_fields(&dns_tail_v6->ans[i], record->ttl);
+    struct dns_query_response_tail* tail,
+    __u32 max,
+    __u16 trans_id) {
+  if (!record || !tail)
+    return 0;
+  const __u32 total =
+      record->aaaa_count < MAX_RECORDS ? record->aaaa_count : MAX_RECORDS;
+  __u32 count = total < max ? total : max;
+  barrier_var(count);
+  const __u32 start = total ? bpf_ntohs(trans_id) % total : 0;
+  for (__u32 i = 0; i < MAX_RECORDS && i < count; i++) {
+    __u32 idx = start + i;
+    barrier_var(idx);
+    idx %= total;
+    barrier_var(idx);
+    set_dns_tail_v6_fields(&tail->ans.v6[i], record->ttl);
     __builtin_memcpy(
-        dns_tail_v6->ans[i].address,
-        record->aaaa_records[i],
-        sizeof(dns_tail_v6->ans[i].address));
+        tail->ans.v6[i].address,
+        record->aaaa_records[idx & (MAX_RECORDS - 1)],
+        sizeof(tail->ans.v6[i].address));
   }
-  dns_tail_v6->padding = 0;
-  *records_cnt = record->aaaa_count;
-  *tail_size = sizeof(struct domain_info) +
-      sizeof(struct answer_v6) * record->aaaa_count;
-  return *tail_size <= sizeof(struct dns_query_response_tail_v6);
+  return count;
+}
+
+// XDP grows a reply into the frame's headroom, of which drivers guarantee 256
+// bytes (XDP_PACKET_HEADROOM), less the struct xdp_frame kept there.
+#define XDP_MAX_REPLY_GROWTH 192
+
+// How many answers of answer_size bytes a reply can hold: the DNS message stays
+// within DNS_MAX_UDP_SIZE, and an XDP reply within the headroom.
+static __always_inline __u32 answers_that_fit(
+    void* ctx,
+    __u32 trans_off,
+    __u32 dname_len,
+    __u32 answer_size) {
+  const __u32 question_len =
+      sizeof(struct header) + dname_len + sizeof(struct domain_info);
+  __u32 room = DNS_MAX_UDP_SIZE - question_len;
+#ifdef __XDP__
+  const __u32 query_len = GET_PKT_LEN(ctx) - trans_off - sizeof(struct udphdr);
+  const __u32 growth_room = query_len + XDP_MAX_REPLY_GROWTH - question_len;
+  if (growth_room < room)
+    room = growth_room;
+#endif
+  return room / answer_size;
 }
 
 static __always_inline void compute_udp_checksum(
@@ -458,10 +496,7 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   void* data = (void*)(long)GET_DATA_PTR(ctx)->data;
   void* data_end = (void*)(long)GET_DATA_PTR(ctx)->data_end;
   struct dns_query_response_head dns_head;
-  bool is_v4_query = false;
-  struct dns_query_response_tail_v4 dns_tail = {};
-  struct dns_query_response_tail_v6 dns_tail_v6 = {};
-  __u32 dns_tail_size = 0;
+  __u32 dns_tail_size = sizeof(struct domain_info);
   struct bpf_dynptr dptr;
   struct ethhdr* eth = data;
   struct ipv6hdr* ip6h = (struct ipv6hdr*)(eth + 1);
@@ -501,7 +536,9 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   __u32 one = 1;
   __u64* name_buf = bpf_map_lookup_elem(&dns_name_buf, &zero);
   __u64* key = bpf_map_lookup_elem(&dns_name_buf, &one);
-  if (!name_buf || !key)
+  struct dns_query_response_tail* tail =
+      bpf_map_lookup_elem(&dns_tail_buf, &zero);
+  if (!name_buf || !key || !tail)
     return RESULT_SKIP;
   __builtin_memset(name_buf, 0, MAX_SUPPORTED_FQDN_LEN);
   char* dns_name = (char*)name_buf;
@@ -527,27 +564,40 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
 
   __u32 records_cnt = 0;
   __u16 rcode = 0;
+  __u32 stats_key = DNS_QUERY_STATS_NXDOMAIN_KEY;
   const __u16 qtype = bpf_ntohs(query_info.type);
+  tail->info = query_info;
   if (!record) {
     if (!in_zone((const __u8*)key, dname_len))
       return RESULT_SKIP;
-    // The tail of an A reply without answers holds just the question.
     rcode = DNS_RCODE_NXDOMAIN;
-    dns_tail.info = query_info;
-    dns_tail_size = sizeof(dns_tail.info);
-    is_v4_query = true;
   } else if (qtype == DNS_QUERY_TYPE_A) {
-    dns_tail.info = query_info;
-    if (!build_v4_response(record, &dns_tail, &records_cnt, &dns_tail_size))
-      return RESULT_SKIP;
-    is_v4_query = true;
+    records_cnt = build_v4_answers(
+        record,
+        tail,
+        answers_that_fit(ctx, trans_off, dname_len, sizeof(struct answer_v4)),
+        dns_head.h.trans_id);
+    dns_tail_size += records_cnt * sizeof(struct answer_v4);
+    stats_key = DNS_QUERY_STATS_V4_KEY;
   } else if (qtype == DNS_QUERY_TYPE_AAAA) {
-    dns_tail_v6.info = query_info;
-    if (!build_v6_response(record, &dns_tail_v6, &records_cnt, &dns_tail_size))
-      return RESULT_SKIP;
+    records_cnt = build_v6_answers(
+        record,
+        tail,
+        answers_that_fit(ctx, trans_off, dname_len, sizeof(struct answer_v6)),
+        dns_head.h.trans_id);
+    dns_tail_size += records_cnt * sizeof(struct answer_v6);
+    stats_key = DNS_QUERY_STATS_V6_KEY;
   } else {
     return RESULT_SKIP;
   }
+  // The verifier loses the bound of the tail's size through the answers; the
+  // checksum and the packet write read that many bytes of the tail. The
+  // barriers keep the compiler from dropping the check or using a copy made
+  // before it.
+  barrier_var(dns_tail_size);
+  if (dns_tail_size > sizeof(*tail))
+    return RESULT_SKIP;
+  barrier_var(dns_tail_size);
   set_dns_head_fields(&dns_head, records_cnt, rcode);
 
   __u32 new_payload_len = sizeof(dns_head) + dname_len + dns_tail_size;
@@ -562,13 +612,12 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
     swap_ipv4(iph, new_payload_len);
   swap_udp(&dns_head.udp, new_payload_len);
 
-  void* tail_ptr = is_v4_query ? (void*)&dns_tail : (void*)&dns_tail_v6;
   if (l3_len == sizeof(struct ipv6hdr))
     compute_udp_checksum(
         &dns_head,
         dns_name,
         dname_len,
-        tail_ptr,
+        tail,
         dns_tail_size,
         &ip6h->saddr,
         2 * sizeof(ip6h->saddr));
@@ -577,19 +626,16 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
         &dns_head,
         dns_name,
         dname_len,
-        tail_ptr,
+        tail,
         dns_tail_size,
         &iph->saddr,
         2 * sizeof(iph->saddr));
 
   int result = write_response_packet(
-      ctx, &dns_head, dns_name, dname_len, tail_ptr, dns_tail_size, trans_off);
+      ctx, &dns_head, dns_name, dname_len, tail, dns_tail_size, trans_off);
 
   if (result == RESULT_REPLY)
-    update_stats(
-        rcode             ? DNS_QUERY_STATS_NXDOMAIN_KEY
-            : is_v4_query ? DNS_QUERY_STATS_V4_KEY
-                          : DNS_QUERY_STATS_V6_KEY);
+    update_stats(stats_key);
 
   return result;
 }

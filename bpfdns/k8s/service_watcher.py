@@ -26,7 +26,7 @@ import urllib.parse
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 FIELD_SELECTOR = "spec.clusterIP!=None,spec.type!=ExternalName"
 INITIAL_EVENTS_END = "k8s.io/initial-events-end"
-MAX_RECORDS = 2  # addresses per family, as in dns.shared.h
+MAX_RECORDS = 32  # addresses per family, as in dns.shared.h
 
 logger: logging.Logger = logging.getLogger(__name__)
 

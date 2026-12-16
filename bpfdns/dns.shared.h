@@ -13,7 +13,7 @@
 // checksum reads the name in 4-byte words.
 #define MAX_SUPPORTED_FQDN_LEN 256
 
-#define MAX_RECORDS 2
+#define MAX_RECORDS 32
 struct dns_record {
   __u32 a_count;
   __u32 aaaa_count;

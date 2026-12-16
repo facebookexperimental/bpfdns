@@ -70,6 +70,17 @@ std::vector<uint8_t> wireName(const std::string& name) {
   const auto key = nameKey(name);
   return {key.begin(), key.begin() + name.size() + 2};
 }
+
+// keep.test with one address of the type more than a name holds
+std::string tooManyAddresses(
+    const std::string& type,
+    const std::string& prefix) {
+  std::string json = R"({"keep.test":{")" + type + R"(":[)";
+  for (int i = 1; i <= MAX_RECORDS + 1; i++) {
+    json += (i > 1 ? ",\"" : "\"") + prefix + std::to_string(i) + "\"";
+  }
+  return json + "]}}";
+}
 } // namespace
 
 extern "C" int __wrap_bpf_map_update_elem(
@@ -226,8 +237,8 @@ TEST_F(DnsLoaderTest, Load_InvalidConfig_PreservesExistingEntries) {
            R"({"keep.test":{"A":false}})",
            R"({"keep.test":{"a":["192.0.2.2"]}})",
            R"({"keep.test":{"A":["192.0.2.1","192.0.2.2","bad"]}})",
-           R"({"keep.test":{"A":["192.0.2.1","192.0.2.2","192.0.2.3"]}})",
-           R"({"keep.test":{"AAAA":["::1","::2","::3"]}})",
+           tooManyAddresses("A", "192.0.2."),
+           tooManyAddresses("AAAA", "2001:db8::"),
            R"({"":{}})",
            R"({".":{}})",
            R"({"keep..test":{}})",
