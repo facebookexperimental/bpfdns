@@ -209,12 +209,20 @@ TEST_F(DnsLoaderTest, Load_InvalidConfig_PreservesExistingEntries) {
            R"({".":{}})",
            R"({"keep..test":{}})",
            R"({"keep.test":{},"keep.test.":{}})",
+           R"({"keep.test":{},"KEEP.test":{}})",
            R"({"aaa.test":{},"keep.test":{"AAAA":["bad"]}})"}) {
     SCOPED_TRACE(invalid);
     EXPECT_TRUE(load(invalid));
     ASSERT_EQ(entries.size(), 1);
     EXPECT_EQ(memcmp(&entries.begin()->second, &original, sizeof(original)), 0);
   }
+}
+
+TEST_F(DnsLoaderTest, Load_MixedCaseName_StoredInLowercase) {
+  ASSERT_FALSE(load(R"({"Keep.TEST":{}})"));
+  const DnsKey keep{'\4', 'k', 'e', 'e', 'p', '\4', 't', 'e', 's', 't'};
+  EXPECT_EQ(entries.size(), 1);
+  EXPECT_TRUE(entries.count(keep));
 }
 
 TEST_F(DnsLoaderTest, Load_DeeplyNestedValue_ReturnsError) {

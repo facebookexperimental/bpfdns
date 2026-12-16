@@ -18,6 +18,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -1039,6 +1040,40 @@ TEST_F(DnsBpfTest, PassThrough_ClassChaos) {
   auto result = runProgram(pkt);
   EXPECT_EQ(result.retval, XDP_PASS);
   EXPECT_EQ(result.data_out, pkt);
+}
+
+// --- Case of the query name ---
+
+TEST_F(DnsBpfTest, Response_A_MixedCaseQueryRepeatedAsAsked) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  const auto pkt = buildDnsQueryPacket("ExAmple.COM", kDnsQueryTypeA);
+  const auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+
+  const auto dnsName = encodeDnsName("ExAmple.COM");
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      1,
+      static_cast<uint32_t>(dnsName.size()));
+  ASSERT_GE(result.data_out.size(), kDnsOff + kDnsHeaderSize + dnsName.size());
+  EXPECT_TRUE(
+      std::equal(
+          dnsName.begin(),
+          dnsName.end(),
+          result.data_out.begin() + kDnsOff + kDnsHeaderSize));
+}
+
+TEST_F(DnsBpfTest, CaseFolding_OnlyAsciiLetters) {
+  // '@' and '[' border 'A' to 'Z', and 0xc1 has the low 7 bits of 'A'. Adding
+  // 0x20 to them would make '`', '{' and 0xe1.
+  addDnsRecord("@[\xc1.example", {htonl(0xC0A80001)}, {});
+  EXPECT_EQ(
+      runProgram(buildDnsQueryPacket("@[\xc1.EXAMPLE", kDnsQueryTypeA)).retval,
+      XDP_TX);
+  EXPECT_EQ(
+      runProgram(buildDnsQueryPacket("`{\xe1.example", kDnsQueryTypeA)).retval,
+      XDP_PASS);
 }
 
 // --- Answer expiry ---
