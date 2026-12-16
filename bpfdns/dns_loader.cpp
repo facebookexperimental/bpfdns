@@ -152,6 +152,12 @@ DEFINE_string(
     "Where --redirect_suffix sends queries: <IPv4>[:port] and/or "
     "[<IPv6>][:port], comma-separated; the port defaults to 53");
 
+DEFINE_uint32(
+    redirect_lease_s,
+    0,
+    "With --pin_dir, stop redirecting this many seconds after the loader last "
+    "renewed the lease; 0 to redirect for as long as the pins exist");
+
 namespace {
 
 using DnsKey = std::array<uint8_t, MAX_SUPPORTED_FQDN_LEN>;
@@ -167,6 +173,7 @@ struct DnsBpfMaps {
   int map_stats_fd;
   int config_fd;
   int rrsets_fd;
+  int redirect_fd;
   int redirect_stats_fd;
 };
 
@@ -842,6 +849,13 @@ bool write_config(int config_fd, const dns_config& config) {
   return bpf_map_update_elem(config_fd, &key, &config, BPF_ANY) == 0;
 }
 
+std::chrono::nanoseconds monotonic_now() {
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return std::chrono::seconds(now.tv_sec) +
+      std::chrono::nanoseconds(now.tv_nsec);
+}
+
 bool set_answers_expiry(int config_fd, uint64_t expires_ns) {
   const uint32_t key = 0;
   dns_config config{};
@@ -884,11 +898,8 @@ void extend_answers_if_fresh(
   if (!extend) {
     return;
   }
-  timespec now{};
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  const auto expires = std::chrono::seconds(now.tv_sec) +
-      std::chrono::nanoseconds(now.tv_nsec) +
-      std::chrono::seconds(FLAGS_heartbeat_max_age_s);
+  const auto expires =
+      monotonic_now() + std::chrono::seconds(FLAGS_heartbeat_max_age_s);
   if (!set_answers_expiry(config_fd, expires.count())) {
     std::cerr << "Failed to extend answers: "
               << std::generic_category().message(errno) << "\n";
@@ -1096,6 +1107,14 @@ void check_redirect_flags() {
   if (!redirecting()) {
     return;
   }
+  if (FLAGS_redirect_lease_s != 0 &&
+      (!node_mode() ||
+       std::chrono::seconds(FLAGS_redirect_lease_s) <= kNodeLoopPeriod)) {
+    throw std::runtime_error(
+        fmt::format(
+            "--redirect_lease_s needs --pin_dir and a value above {}",
+            kNodeLoopPeriod.count()));
+  }
   if (FLAGS_attach_point != "tc") {
     throw std::runtime_error("--redirect_suffix needs --attach_point=tc");
   }
@@ -1131,6 +1150,21 @@ bool write_redirect(int redirect_fd, const Redirect& redirect, bool reroute) {
   std::copy(redirect.suffix.begin(), redirect.suffix.end(), config.suffix);
   std::copy(redirect.targets.begin(), redirect.targets.end(), config.targets);
   const uint32_t key = 0;
+  return bpf_map_update_elem(redirect_fd, &key, &config, BPF_ANY) == 0;
+}
+
+// Pinned programs stop redirecting --redirect_lease_s after the last renewal.
+bool renew_redirect_lease(int redirect_fd) {
+  if (FLAGS_redirect_lease_s == 0) {
+    return true;
+  }
+  const uint32_t key = 0;
+  dns_redirect_config config{};
+  if (bpf_map_lookup_elem(redirect_fd, &key, &config) != 0) {
+    return false;
+  }
+  config.expires_ns =
+      (monotonic_now() + std::chrono::seconds(FLAGS_redirect_lease_s)).count();
   return bpf_map_update_elem(redirect_fd, &key, &config, BPF_ANY) == 0;
 }
 
@@ -1275,6 +1309,95 @@ std::optional<std::string> pinMaps(
   return std::nullopt;
 }
 
+// In node mode, the programs of every loader share the redirect maps under
+// <pin_dir>, so that they all use the latest settings and restore each other's
+// replies. A pin's suffix changes whenever the meaning of its map does.
+struct SharedMap {
+  bpf_map* map;
+  const char* pin;
+};
+
+std::string shared_map_path(const SharedMap& shared) {
+  return FLAGS_pin_dir + "/" + shared.pin;
+}
+
+bool same_map(int fd, const bpf_map* map) {
+  bpf_map_info info{};
+  uint32_t info_size = sizeof(info);
+  return bpf_obj_get_info_by_fd(fd, &info, &info_size) == 0 &&
+      info.type == bpf_map__type(map) &&
+      info.key_size == bpf_map__key_size(map) &&
+      info.value_size == bpf_map__value_size(map) &&
+      info.max_entries == bpf_map__max_entries(map) &&
+      info.map_flags == bpf_map__map_flags(map);
+}
+
+std::string failed(const std::string& action, const std::string& path) {
+  return fmt::format(
+      "Failed to {} {}: {}",
+      action,
+      path,
+      std::generic_category().message(errno));
+}
+
+// An all-zero dns_redirect_config turns the redirect off.
+std::optional<std::string> zero_redirect(const std::string& path) {
+  const int fd = bpf_obj_get(path.c_str());
+  if (fd < 0) {
+    return errno == ENOENT ? std::nullopt : std::optional(failed("open", path));
+  }
+  bpf_map_info info{};
+  uint32_t info_size = sizeof(info);
+  const bool read = bpf_obj_get_info_by_fd(fd, &info, &info_size) == 0;
+  const std::vector<uint8_t> zero(read ? info.value_size : 0);
+  const uint32_t key = 0;
+  const bool zeroed =
+      read && bpf_map_update_elem(fd, &key, zero.data(), BPF_ANY) == 0;
+  auto error = zeroed ? std::nullopt : std::optional(failed("zero", path));
+  close(fd);
+  if (zeroed) {
+    fmt::print("Stopped redirecting in the programs that use {}\n", path);
+  }
+  return error;
+}
+
+// Reuses the pinned maps if all of them match; otherwise the programs that use
+// them stop redirecting, and new maps replace them.
+std::optional<std::string> share_redirect_maps(
+    const std::array<SharedMap, 3>& maps,
+    bool redirect) {
+  bool reusable = true;
+  for (const auto& shared : maps) {
+    const int fd = bpf_obj_get(shared_map_path(shared).c_str());
+    reusable = reusable && fd >= 0 && same_map(fd, shared.map);
+    if (fd >= 0) {
+      close(fd);
+    }
+  }
+  if (!redirect || !reusable) {
+    if (auto error = zero_redirect(shared_map_path(maps[0]))) {
+      return error;
+    }
+  }
+  if (!redirect) {
+    return std::nullopt;
+  }
+  for (const auto& shared : maps) {
+    const auto path = shared_map_path(shared);
+    if (!reusable && unlink(path.c_str()) != 0 && errno != ENOENT) {
+      return failed("unpin", path);
+    }
+    if (const int err = bpf_map__set_pin_path(shared.map, path.c_str())) {
+      return fmt::format("Failed to pin {}: {}", path, strerror(-err));
+    }
+  }
+  fmt::print(
+      "{} redirect maps in {}\n",
+      reusable ? "Reusing the" : "Pinning new",
+      FLAGS_pin_dir);
+  return std::nullopt;
+}
+
 struct AttachedProgram {
   std::shared_ptr<void> skeleton;
   // Destroyed after the egress link, so that queries in flight get replies
@@ -1316,6 +1439,17 @@ std::optional<AttachedProgram> attachProgram(
     prog = skel->progs.tcx_dns;
     // Restores replies only when a redirect is configured.
     bpf_program__set_autoload(skel->progs.tcx_dns_reply, redirect.has_value());
+    if (node_mode()) {
+      const auto shareErr = share_redirect_maps(
+          {{{skel->maps.dns_redirect, "redirect_v1"},
+            {skel->maps.dns_redirect_flows, "redirect_flows_v1"},
+            {skel->maps.dns_redirect_stats, "redirect_stats_v1"}}},
+          redirect.has_value());
+      if (shareErr) {
+        std::cerr << *shareErr << "\n";
+        return std::nullopt;
+      }
+    }
   } else {
     prog = skel->progs.dns_xdp;
   }
@@ -1338,6 +1472,7 @@ std::optional<AttachedProgram> attachProgram(
       bpf_map__fd(skel->maps.dns_stats),
       bpf_map__fd(skel->maps.dns_config),
       bpf_map__fd(skel->maps.dns_rrsets),
+      bpf_map__fd(skel->maps.dns_redirect),
       bpf_map__fd(skel->maps.dns_redirect_stats),
   };
   if (maps.map_fd < 0 || maps.map_stats_fd < 0 || maps.config_fd < 0 ||
@@ -1360,8 +1495,8 @@ std::optional<AttachedProgram> attachProgram(
     return std::nullopt;
   }
   if (redirect &&
-      !write_redirect(
-          bpf_map__fd(skel->maps.dns_redirect), *redirect, !node_mode())) {
+      (!write_redirect(maps.redirect_fd, *redirect, !node_mode()) ||
+       !renew_redirect_lease(maps.redirect_fd))) {
     std::cerr << "Failed to write dns_redirect: "
               << std::generic_category().message(errno) << "\n";
     return std::nullopt;
@@ -2081,6 +2216,10 @@ void increaseMemlockLimit() {
   bool extending = false;
   for (uint64_t loop = 0;; loop++) {
     extend_answers_if_fresh(maps.config_fd, json_mtime, extending);
+    if (watch && !renew_redirect_lease(maps.redirect_fd)) {
+      std::cerr << "Failed to renew the redirect lease: "
+                << std::generic_category().message(errno) << "\n";
+    }
     if (node_mode()) {
       check_pin_dir(pin_dir_fd);
       node.answering =
