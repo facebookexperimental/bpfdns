@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends make clang \
             linux-tools-generic libbpf-dev g++ libgflags-dev libfmt-dev \
-            nlohmann-json3-dev libgtest-dev
+            nlohmann-json3-dev libgtest-dev iproute2
           echo "BPFTOOL=$(ls /usr/lib/linux-tools/*/bpftool | head -n1)" >> "$GITHUB_ENV"
       - run: make
       - run: make check

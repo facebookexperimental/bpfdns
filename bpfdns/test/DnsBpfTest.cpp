@@ -8,18 +8,29 @@
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <linux/ethtool.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/pkt_cls.h>
+#include <linux/sockios.h>
 #include <linux/udp.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
@@ -27,6 +38,8 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "bpfdns/dns.shared.h"
@@ -2289,3 +2302,250 @@ TEST_F(DnsReplyTest, PassThrough_HostLoaderReplyProgram) {
   EXPECT_EQ(redirectStat(host->maps.dns_redirect_stats, kUnmatched), 1);
   EXPECT_EQ(runReply(reply).data_out, fromServer(reply));
 }
+
+// --- Redirects over a veth pair ---
+
+namespace {
+
+// The target answers, and a server on port 53 refuses (rcode 5).
+constexpr uint16_t kTargetAnswer = kDnsFlagQR;
+constexpr uint16_t kServerAnswer = kDnsFlagQR | 5;
+
+// Runs fn in a thread in network namespace ns, as setns changes only the
+// calling thread.
+template <typename Fn>
+void inNetns(const std::string& ns, Fn fn) {
+  std::thread([&] {
+    const int fd = open(("/run/netns/" + ns).c_str(), O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0) << ns << ": " << strerror(errno);
+    const int rc = setns(fd, CLONE_NEWNET);
+    close(fd);
+    ASSERT_EQ(rc, 0) << "setns: " << strerror(errno);
+    fn();
+  }).join();
+}
+
+int udpSocketIn(const std::string& ns, int family) {
+  int fd = -1;
+  inNetns(ns, [&] { fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0); });
+  EXPECT_GE(fd, 0) << strerror(errno);
+  return fd;
+}
+
+sockaddr_storage sockAddr(const std::string& address, uint16_t port) {
+  sockaddr_storage storage{};
+  auto* in = reinterpret_cast<sockaddr_in*>(&storage);
+  auto* in6 = reinterpret_cast<sockaddr_in6*>(&storage);
+  if (inet_pton(AF_INET, address.c_str(), &in->sin_addr) == 1) {
+    in->sin_family = AF_INET;
+    in->sin_port = htons(port);
+  } else {
+    EXPECT_EQ(inet_pton(AF_INET6, address.c_str(), &in6->sin6_addr), 1);
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = htons(port);
+  }
+  return storage;
+}
+
+} // namespace
+
+// tcx_dns and tcx_dns_reply on veth0 in the client namespace, whose peer veth1
+// has the servers 10.0.0.2 and fd00::2 and the targets 10.0.0.3 and fd00::3
+class DnsVethTest : public DnsRedirectTest {
+ protected:
+  void SetUp() override {
+    DnsRedirectTest::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+    static int count = 0;
+    const auto id = std::to_string(getpid()) + "-" + std::to_string(++count);
+    client_ = "bpfdns-client-" + id;
+    peer_ = "bpfdns-peer-" + id;
+    const auto c = "-n " + client_ + " ";
+    const auto p = "-n " + peer_ + " ";
+    for (const auto& args : {
+             "netns add " + client_,
+             "netns add " + peer_,
+             c + "link add veth0 type veth peer name veth1 netns " + peer_,
+             c + "addr add 10.0.0.1/24 dev veth0",
+             c + "addr add fd00::1/64 dev veth0 nodad",
+             c + "link set veth0 up",
+             p + "addr add 10.0.0.2/24 dev veth1",
+             p + "addr add 10.0.0.3/24 dev veth1",
+             p + "addr add fd00::2/64 dev veth1 nodad",
+             p + "addr add fd00::3/64 dev veth1 nodad",
+             p + "link set veth1 up",
+         }) {
+      ip(args);
+      if (HasFatalFailure()) {
+        return;
+      }
+    }
+    // A namespace drops neighbor solicitations until its link has the ff00::/8
+    // route, which the kernel adds only once its link watcher, rate limited to
+    // once a second, marks the link up.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (const auto& [ns, dev] :
+         {std::pair{client_, "veth0"}, std::pair{peer_, "veth1"}}) {
+      while (!ipPrints(
+          "-n " + ns + " -6 route show table local ff00::/8 dev " + dev)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+            << "No IPv6 multicast route on " << dev << " in " << ns
+            << " after 5s";
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+    inNetns(client_, [&] {
+      const int ifindex = if_nametoindex("veth0");
+      ASSERT_GT(ifindex, 0) << strerror(errno);
+      for (auto* prog :
+           {tcSkel_->progs.tcx_dns, tcSkel_->progs.tcx_dns_reply}) {
+        bpf_link* link = bpf_program__attach_tcx(prog, ifindex, nullptr);
+        ASSERT_NE(link, nullptr)
+            << bpf_program__name(prog) << ": " << strerror(errno);
+        links_.emplace_back(link, bpf_link__destroy);
+      }
+    });
+    for (const auto& [address, port] :
+         {std::pair{"10.0.0.3", kTargetPort},
+          std::pair{"fd00::3", kTargetPort},
+          std::pair{"10.0.0.2", kDnsPort},
+          std::pair{"fd00::2", kDnsPort}}) {
+      const auto addr = sockAddr(address, port);
+      const int fd = udpSocketIn(peer_, addr.ss_family);
+      responders_.push_back(fd);
+      ASSERT_EQ(
+          bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0)
+          << address << ": " << strerror(errno);
+    }
+    responder_ = std::thread([this] { respond(); });
+    setRedirect(vethConfig());
+  }
+
+  void TearDown() override {
+    stop_ = true;
+    if (responder_.joinable()) {
+      responder_.join();
+    }
+    for (const int fd : responders_) {
+      close(fd);
+    }
+    links_.clear();
+    for (const auto& ns : {client_, peer_}) {
+      if (!ns.empty() && access(("/run/netns/" + ns).c_str(), F_OK) == 0) {
+        ip("netns del " + ns);
+      }
+    }
+    DnsRedirectTest::TearDown();
+  }
+
+  static dns_redirect_config vethConfig() {
+    auto config = redirectConfig();
+    inet_pton(AF_INET6, "::ffff:10.0.0.3", config.targets[0].addr);
+    inet_pton(AF_INET6, "fd00::3", config.targets[1].addr);
+    return config;
+  }
+
+  static void ip(const std::string& args) {
+    const auto command = "ip " + args;
+    ASSERT_EQ(std::system(command.c_str()), 0)
+        << command << " (needs iproute2)";
+  }
+
+  static bool ipPrints(const std::string& args) {
+    const std::unique_ptr<FILE, decltype(&pclose)> out(
+        popen(("ip " + args).c_str(), "r"), pclose);
+    return out && fgetc(out.get()) != EOF;
+  }
+
+  // Echoes each query with QR set, and REFUSED from port 53.
+  void respond() {
+    std::vector<pollfd> fds;
+    for (const int fd : responders_) {
+      fds.push_back({fd, POLLIN, 0});
+    }
+    while (!stop_) {
+      if (poll(fds.data(), fds.size(), 50) <= 0) {
+        continue;
+      }
+      for (size_t i = 0; i < fds.size(); i++) {
+        sockaddr_storage from{};
+        socklen_t fromLen = sizeof(from);
+        std::vector<uint8_t> msg(512);
+        const auto len = recvfrom(
+            fds[i].fd,
+            msg.data(),
+            msg.size(),
+            MSG_DONTWAIT,
+            reinterpret_cast<sockaddr*>(&from),
+            &fromLen);
+        if (len < static_cast<ssize_t>(kDnsHeaderSize)) {
+          continue;
+        }
+        msg.resize(len);
+        writeU16(
+            msg, 2, readU16(msg, 2) | (i < 2 ? kTargetAnswer : kServerAnswer));
+        sendto(
+            fds[i].fd,
+            msg.data(),
+            msg.size(),
+            0,
+            reinterpret_cast<sockaddr*>(&from),
+            fromLen);
+      }
+    }
+  }
+
+  // The flags of the reply to a query for name from a client socket connected
+  // to address and port
+  std::optional<uint16_t> ask(
+      const std::string& address,
+      uint16_t port,
+      const std::string& name = "www.example.net",
+      int timeoutMs = 2000) {
+    const auto to = sockAddr(address, port);
+    const int fd = udpSocketIn(client_, to.ss_family);
+    const auto pkt = buildDnsQueryPacket(name, kDnsQueryTypeA);
+    const std::vector<uint8_t> query(pkt.begin() + kDnsOff, pkt.end());
+    std::vector<uint8_t> reply(512);
+    pollfd pfd = {fd, POLLIN, 0};
+    ssize_t len = -1;
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0 &&
+        send(fd, query.data(), query.size(), 0) ==
+            static_cast<ssize_t>(query.size()) &&
+        poll(&pfd, 1, timeoutMs) == 1) {
+      len = recv(fd, reply.data(), reply.size(), 0);
+    }
+    close(fd);
+    if (len < static_cast<ssize_t>(kDnsHeaderSize) ||
+        memcmp(reply.data(), query.data(), 2)) {
+      return std::nullopt;
+    }
+    return readU16(reply, 2);
+  }
+
+  // With tx checksum offload off on both ends, each receiver verifies the
+  // checksums of the rewritten packets.
+  void setTxChecksum(bool on) {
+    for (const auto& [ns, dev] :
+         {std::pair{client_, "veth0"}, std::pair{peer_, "veth1"}}) {
+      ethtool_value value = {ETHTOOL_STXCSUM, on};
+      ifreq ifr{};
+      snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", dev);
+      ifr.ifr_data = reinterpret_cast<char*>(&value);
+      const int fd = udpSocketIn(ns, AF_INET);
+      EXPECT_EQ(ioctl(fd, SIOCETHTOOL, &ifr), 0)
+          << dev << ": " << strerror(errno);
+      close(fd);
+    }
+  }
+
+  std::string client_;
+  std::string peer_;
+  std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> links_;
+  std::vector<int> responders_;
+  std::thread responder_;
+  std::atomic<bool> stop_ = false;
+};
