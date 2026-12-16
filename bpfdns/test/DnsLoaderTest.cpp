@@ -49,6 +49,14 @@ int link_update_error = 0;
 // The programs of the fds that bpf_prog_get_fd_by_id returned
 std::map<int, uint32_t> prog_ids;
 std::vector<LinkUpdate> link_updates;
+// Regular files stand in for pins. bpf_obj_get opens them, and the info of an
+// fd it returned is the map or link info under the file's path.
+std::map<int, std::string> pin_fds;
+std::vector<std::string> opened_pins;
+std::map<std::string, bpf_map_info> pinned_maps;
+std::map<std::string, bpf_link_info> pinned_links;
+// The last value written to each pinned map
+std::map<std::string, std::vector<uint8_t>> pinned_values;
 // NOLINTEND(facebook-avoid-non-const-global-variables)
 
 DnsKey keyOf(const void* key) {
@@ -115,6 +123,12 @@ extern "C" int __wrap_bpf_map_update_elem(
     errno = update_error;
     return -1;
   }
+  if (pin_fds.count(fd)) {
+    const auto& path = pin_fds[fd];
+    const auto* bytes = static_cast<const uint8_t*>(value);
+    pinned_values[path].assign(bytes, bytes + pinned_maps[path].value_size);
+    return 0;
+  }
   if (fd == kConfigFd) {
     config = *static_cast<const dns_config*>(value);
     entries_at_config_write = entries.size();
@@ -143,6 +157,10 @@ extern "C" int __wrap_bpf_map_update_elem(
 
 extern "C" int
 __wrap_bpf_map_lookup_elem(int fd, const void* /* key */, void* value) {
+  if (fd == kRedirectFd) {
+    memcpy(value, &redirect_config, sizeof(redirect_config));
+    return 0;
+  }
   EXPECT_EQ(fd, kConfigFd);
   memcpy(value, &config, sizeof(config));
   return 0;
@@ -195,11 +213,20 @@ extern "C" int __wrap_bpf_map_delete_elem(int fd, const void* key) {
 
 extern "C" int
 __wrap_bpf_obj_get_info_by_fd(int fd, void* info, __u32* info_len) {
+  const auto pin = pin_fds.find(fd);
+  if (pin != pin_fds.end() && pinned_links.count(pin->second)) {
+    memcpy(info, &pinned_links[pin->second], sizeof(bpf_link_info));
+    return 0;
+  }
   if (fd == kLinkFd) {
     memcpy(info, &link_info, sizeof(link_info));
     return 0;
   }
   EXPECT_EQ(*info_len, sizeof(bpf_map_info));
+  if (pin != pin_fds.end()) {
+    memcpy(info, &pinned_maps[pin->second], sizeof(bpf_map_info));
+    return 0;
+  }
   if (fd == kRrsetsFd) {
     static_cast<bpf_map_info*>(info)->max_entries = rrsets_capacity;
     return 0;
@@ -234,6 +261,15 @@ extern "C" int __wrap_bpf_link_update(
     return -1;
   }
   return 0;
+}
+
+extern "C" int __wrap_bpf_obj_get(const char* path) {
+  opened_pins.emplace_back(path);
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    pin_fds[fd] = path;
+  }
+  return fd;
 }
 
 class DnsLoaderTest : public ::testing::Test {
@@ -771,6 +807,7 @@ class UpdateLinkTest : public ::testing::Test {
   }
   void TearDown() override {
     std::filesystem::remove_all(dir_);
+    pin_fds.clear();
   }
   // A regular file stands in for the link pin, which update_link only unlinks.
   void pin() {
@@ -893,6 +930,212 @@ TEST_F(UpdateLinkTest, MoveFailure_UnpinsOnlyDeadOrDuplicateLinks) {
     EXPECT_TRUE(update());
     EXPECT_EQ(pinned(), kept);
   }
+}
+
+class SharedMapsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char dir[] = "/tmp/dns-loader-maps-XXXXXX";
+    ASSERT_NE(mkdtemp(dir), nullptr);
+    FLAGS_pin_dir = dir;
+    skel_.reset(dns_tc_bpf__open());
+    ASSERT_TRUE(skel_);
+    maps_ = {{
+        {skel_->maps.dns_redirect, "redirect_v1"},
+        {skel_->maps.dns_redirect_flows, "redirect_flows_v1"},
+        {skel_->maps.dns_redirect_stats, "redirect_stats_v1"},
+    }};
+    pinned_maps.clear();
+    pinned_values.clear();
+    for (const auto& shared : maps_) {
+      const auto path = shared_map_path(shared);
+      ASSERT_TRUE(std::ofstream(path).good());
+      auto& info = pinned_maps[path];
+      info.type = bpf_map__type(shared.map);
+      info.key_size = bpf_map__key_size(shared.map);
+      info.value_size = bpf_map__value_size(shared.map);
+      info.max_entries = bpf_map__max_entries(shared.map);
+      info.map_flags = bpf_map__map_flags(shared.map);
+    }
+  }
+  void TearDown() override {
+    std::filesystem::remove_all(FLAGS_pin_dir);
+    pin_fds.clear();
+  }
+  bpf_map_info& pinned(size_t i) {
+    return pinned_maps[shared_map_path(maps_[i])];
+  }
+  // Whether each map's pin is still there, and whether loading pins the map
+  // at it
+  void expectPins(bool kept, bool pinning) {
+    for (const auto& shared : maps_) {
+      SCOPED_TRACE(shared.pin);
+      const auto path = shared_map_path(shared);
+      EXPECT_EQ(std::filesystem::exists(path), kept);
+      const char* pin_path = bpf_map__pin_path(shared.map);
+      EXPECT_EQ(pin_path ? pin_path : "", pinning ? path : "");
+    }
+  }
+  // The write that zeroes the pinned redirect_v1
+  std::map<std::string, std::vector<uint8_t>> zeroedConfig() {
+    const auto path = shared_map_path(maps_[0]);
+    return {{path, std::vector<uint8_t>(pinned(0).value_size)}};
+  }
+  gflags::FlagSaver flags_;
+  std::unique_ptr<dns_tc_bpf, decltype(&dns_tc_bpf__destroy)> skel_{
+      nullptr,
+      dns_tc_bpf__destroy};
+  std::array<SharedMap, 3> maps_{};
+};
+
+TEST_F(SharedMapsTest, CompatiblePins_Reused) {
+  EXPECT_EQ(share_redirect_maps(maps_, true), std::nullopt);
+  EXPECT_TRUE(pinned_values.empty());
+  expectPins(true, true);
+}
+
+TEST_F(SharedMapsTest, MismatchedSizeTypeOrFlags_ConfigZeroedAndPinsReplaced) {
+  const std::vector<std::tuple<const char*, size_t, void (*)(bpf_map_info&)>>
+      mismatches{
+          {"max_entries",
+           1,
+           [](bpf_map_info& info) { info.max_entries = 100; }},
+          {"value_size", 0, [](bpf_map_info& info) { info.value_size -= 8; }},
+          {"type",
+           2,
+           [](bpf_map_info& info) { info.type = BPF_MAP_TYPE_ARRAY; }},
+          {"flags",
+           1,
+           [](bpf_map_info& info) { info.map_flags ^= BPF_F_NO_COMMON_LRU; }},
+      };
+  for (const auto& [field, map, mismatch] : mismatches) {
+    SCOPED_TRACE(field);
+    TearDown();
+    SetUp();
+    mismatch(pinned(map));
+    EXPECT_EQ(share_redirect_maps(maps_, true), std::nullopt);
+    EXPECT_EQ(pinned_values, zeroedConfig());
+    expectPins(false, true);
+  }
+}
+
+TEST_F(SharedMapsTest, NoConfig_ZeroesRedirectV1) {
+  EXPECT_EQ(share_redirect_maps(maps_, false), std::nullopt);
+  EXPECT_EQ(pinned_values, zeroedConfig());
+  expectPins(true, false);
+  pinned_values.clear();
+  std::filesystem::remove(shared_map_path(maps_[0]));
+  EXPECT_EQ(share_redirect_maps(maps_, false), std::nullopt);
+  EXPECT_TRUE(pinned_values.empty());
+}
+
+class ReplyLinkTest : public UpdateLinkTest {
+ protected:
+  void SetUp() override {
+    UpdateLinkTest::SetUp();
+    FLAGS_pin_dir = dir_;
+    FLAGS_netns_dir = dir_ + "/netns";
+    for (const auto* sub : {"/netns", "/links", "/reply_links"}) {
+      std::filesystem::create_directory(dir_ + sub);
+    }
+    ASSERT_TRUE(std::ofstream(FLAGS_netns_dir + "/pod1").good());
+    node_.reply = {8, 3};
+    opened_pins.clear();
+    pinned_links.clear();
+  }
+  // A live link to program prog_id, pinned at <pin_dir>/<pin>
+  std::string pinLink(const std::string& pin, uint32_t prog_id) {
+    const auto path = dir_ + "/" + pin;
+    EXPECT_TRUE(std::ofstream(path).good());
+    pinned_links[path].prog_id = prog_id;
+    pinned_links[path].tcx.ifindex = 2;
+    return path;
+  }
+};
+
+TEST_F(ReplyLinkTest, ReplyLink_MovedToReplyProgramOnceAnswering) {
+  const auto reply = pinLink("reply_links/pod1", 11);
+  const auto egress = pinLink("links/pod1", 1);
+  node_.answering = false;
+  reconcile_links(node_);
+  EXPECT_EQ(opened_pins, (std::vector<std::string>{reply, egress}));
+  EXPECT_TRUE(link_updates.empty());
+  node_.answering = true;
+  reconcile_links(node_);
+  ASSERT_EQ(link_updates.size(), 2);
+  EXPECT_EQ(link_updates[0].prog_fd, node_.reply.fd);
+  EXPECT_EQ(link_updates[0].flags, BPF_F_REPLACE);
+  EXPECT_EQ(link_updates[0].old_prog_id, 11);
+  EXPECT_EQ(link_updates[1].prog_fd, node_.prog.fd);
+  EXPECT_EQ(link_updates[1].old_prog_id, 1);
+}
+
+TEST_F(ReplyLinkTest, MoveFailure_UnpinsOnlyDeadOrDuplicateReplyLinks) {
+  for (const auto& [error, kept] :
+       {std::pair{ENOLINK, false},
+        std::pair{EEXIST, false},
+        std::pair{EPERM, true}}) {
+    SCOPED_TRACE(error);
+    const auto reply = pinLink("reply_links/pod1", 11);
+    link_update_error = error;
+    reconcile_links(node_);
+    EXPECT_EQ(std::filesystem::exists(reply), kept);
+  }
+}
+
+TEST_F(ReplyLinkTest, NoReplyLink_EgressLinkOnlyUnpinnedIfDeviceGone) {
+  const auto egress = pinLink("links/pod1", 1);
+  reconcile_links(node_);
+  EXPECT_EQ(
+      opened_pins,
+      (std::vector<std::string>{dir_ + "/reply_links/pod1", egress}));
+  EXPECT_TRUE(link_updates.empty());
+  EXPECT_TRUE(std::filesystem::exists(egress));
+  pinned_links[egress].tcx.ifindex = 0;
+  reconcile_links(node_);
+  EXPECT_FALSE(std::filesystem::exists(egress));
+  pinLink("links/pod1", 1);
+  node_.reply.fd = -1;
+  reconcile_links(node_);
+  EXPECT_EQ(link_updates.size(), 1);
+  EXPECT_TRUE(std::filesystem::exists(egress));
+}
+
+TEST_F(ReplyLinkTest, Cleanup_ReplyPinsRemovedWithoutConfigOrNetns) {
+  const auto egress = pinLink("links/pod1", node_.prog.id);
+  const auto reply = pinLink("reply_links/pod1", node_.reply.id);
+  const auto gone = pinLink("reply_links/gone", node_.reply.id);
+  FLAGS_cleanup_pinned_links = false;
+  node_.reply.fd = -1;
+  reconcile_links(node_);
+  EXPECT_TRUE(std::filesystem::exists(gone));
+  FLAGS_cleanup_pinned_links = true;
+  node_.reply.fd = 8;
+  reconcile_links(node_);
+  EXPECT_TRUE(std::filesystem::exists(reply));
+  EXPECT_FALSE(std::filesystem::exists(gone));
+  node_.reply.fd = -1;
+  reconcile_links(node_);
+  EXPECT_FALSE(std::filesystem::exists(reply));
+  EXPECT_TRUE(std::filesystem::exists(egress));
+}
+
+TEST_F(ReplyLinkTest, OnLinkWarning_OncePerNetns) {
+  const auto now = std::chrono::steady_clock::now();
+  const std::string warning = "on-link";
+  ASSERT_TRUE(node_.on_link_log.should_log("pod1", warning, now));
+  ASSERT_TRUE(node_.on_link_log.should_log("gone", warning, now));
+  reconcile_links(node_);
+  reconcile_links(node_);
+  EXPECT_FALSE(node_.on_link_log.should_log("pod1", warning, now));
+  EXPECT_TRUE(node_.on_link_log.should_log("gone", warning, now));
+}
+
+TEST(NodeModeTest, OnLinkServers_LocalNotOnLink) {
+  const int lo = static_cast<int>(if_nametoindex("lo"));
+  EXPECT_EQ(
+      on_link_servers({serverKey("::ffff:127.0.0.1"), serverKey("::1")}, lo),
+      "");
 }
 
 TEST_F(DnsLoaderTest, Load_Srv_EncodedAsRrset) {
@@ -1293,6 +1536,20 @@ TEST_F(RedirectFlagsCheckTest, OneFlagXdpOrPinDirWithDevice_Throws) {
   }
 }
 
+TEST_F(
+    RedirectFlagsCheckTest,
+    Lease_NeedsPinDirAndOver1s_IgnoredWithoutSuffix) {
+  FLAGS_redirect_lease_s = 2;
+  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
+  FLAGS_pin_dir = "/sys/fs/bpf/bpfdns";
+  FLAGS_tc_device_name = "";
+  EXPECT_NO_THROW(check_redirect_flags());
+  FLAGS_redirect_lease_s = 1;
+  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
+  FLAGS_redirect_suffix = FLAGS_redirect_to = "";
+  EXPECT_NO_THROW(check_redirect_flags());
+}
+
 TEST_F(RedirectFlagsCheckTest, NamesFile_OptionalOnlyWithRedirectInDeviceMode) {
   FLAGS_json_file_path = "";
   EXPECT_FALSE(load_map_from_json(42, kConfigFd));
@@ -1317,6 +1574,28 @@ TEST(RedirectConfigTest, WriteRedirect_SuffixTargetsAndReroute) {
   std::copy(suffix.begin(), suffix.end(), expected.suffix);
   std::copy(targets.begin(), targets.end(), expected.targets);
   EXPECT_EQ(memcmp(&redirect_config, &expected, sizeof(expected)), 0);
+}
+
+TEST(RedirectConfigTest, RenewRedirectLease_OnlyExpiresWithLease) {
+  gflags::FlagSaver saver;
+  const auto suffix = wireName("example.net");
+  redirect_config = {};
+  redirect_config.expires_ns = 5;
+  redirect_config.suffix_len = suffix.size();
+  std::copy(suffix.begin(), suffix.end(), redirect_config.suffix);
+  redirect_config.targets[1] = redirectTarget("2001:db8::53", 5353);
+  const auto written = redirect_config;
+  FLAGS_redirect_lease_s = 0;
+  ASSERT_TRUE(renew_redirect_lease(kRedirectFd));
+  EXPECT_EQ(memcmp(&redirect_config, &written, sizeof(written)), 0);
+  FLAGS_redirect_lease_s = 30;
+  const auto before = static_cast<uint64_t>((monotonic_now() + 30s).count());
+  ASSERT_TRUE(renew_redirect_lease(kRedirectFd));
+  const auto after = static_cast<uint64_t>((monotonic_now() + 30s).count());
+  EXPECT_GE(redirect_config.expires_ns, before);
+  EXPECT_LE(redirect_config.expires_ns, after);
+  redirect_config.expires_ns = written.expires_ns;
+  EXPECT_EQ(memcmp(&redirect_config, &written, sizeof(written)), 0);
 }
 
 TEST(RedirectConfigTest, RedirectFlowsSize_256PerCpuFrom65536To262144) {

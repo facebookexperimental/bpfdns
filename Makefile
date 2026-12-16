@@ -55,6 +55,7 @@ $(OUT)/dns_loader_test: bpfdns/test/DnsLoaderTest.cpp bpfdns/dns_loader.cpp bpfd
 		-Wl,--wrap=bpf_map_delete_elem,--wrap=bpf_obj_get_info_by_fd \
 		-Wl,--wrap=bpf_map_lookup_elem \
 		-Wl,--wrap=bpf_prog_get_fd_by_id,--wrap=bpf_link_update \
+		-Wl,--wrap=bpf_obj_get \
 		$(LDFLAGS) $(LIBBPF_LDLIBS) -lgflags -lfmt -lgtest -lgtest_main -pthread
 
 check: $(OUT)/dns_loader $(OUT)/dns_loader_test $(OUT)/dns_bpf_test
