@@ -12,6 +12,8 @@
 #include <fmt/format.h>
 #include <linux/ethtool.h>
 #include <linux/magic.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <linux/sockios.h>
 #include <net/if.h> // for if_nametoindex
 #include <sched.h>
@@ -1258,6 +1260,136 @@ std::string device_driver(const std::string& device) {
       : with_errno("unknown");
   close(sock);
   return driver;
+}
+
+struct Route {
+  int ifindex = 0;
+  // RTN_UNICAST, RTN_LOCAL, ...
+  uint8_t type = RTN_UNSPEC;
+  bool gateway = false;
+  // Empty on success
+  std::string error;
+};
+
+constexpr uint32_t kRouteSeq = 1;
+
+void parse_route(const nlmsghdr* header, Route& route) {
+  const auto* message = static_cast<const rtmsg*>(NLMSG_DATA(header));
+  route.type = message->rtm_type;
+  int attrs_len = RTM_PAYLOAD(header);
+  for (const auto* attr = RTM_RTA(message); RTA_OK(attr, attrs_len);
+       attr = RTA_NEXT(attr, attrs_len)) {
+    if (attr->rta_type == RTA_OIF && RTA_PAYLOAD(attr) >= sizeof(uint32_t)) {
+      route.ifindex = *static_cast<const uint32_t*>(RTA_DATA(attr));
+    } else if (attr->rta_type == RTA_GATEWAY || attr->rta_type == RTA_VIA) {
+      route.gateway = true;
+    }
+  }
+}
+
+// Reads the reply to a RTM_GETROUTE request, which may be a multipart message
+// that ends with NLMSG_DONE; returns an error or an empty string.
+std::string receive_route(int sock, Route& route) {
+  alignas(nlmsghdr) char buffer[8192];
+  bool found = false;
+  const auto end = [&] {
+    return found ? std::string() : std::string("no route in the reply");
+  };
+  while (true) {
+    const auto received = recv(sock, buffer, sizeof(buffer), MSG_TRUNC);
+    if (received < 0) {
+      return with_errno("failed to receive the reply");
+    }
+    const auto len = static_cast<size_t>(received);
+    if (len > sizeof(buffer)) {
+      return "the reply is too long";
+    }
+    for (size_t offset = 0; offset + sizeof(nlmsghdr) <= len;) {
+      const auto* header = reinterpret_cast<const nlmsghdr*>(buffer + offset);
+      if (header->nlmsg_len < sizeof(nlmsghdr) ||
+          header->nlmsg_len > len - offset) {
+        return "malformed reply";
+      }
+      offset += NLMSG_ALIGN(header->nlmsg_len);
+      if (header->nlmsg_seq != kRouteSeq) {
+        continue;
+      }
+      if (header->nlmsg_type == NLMSG_DONE) {
+        return end();
+      }
+      if (header->nlmsg_type == NLMSG_ERROR) {
+        if (header->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) {
+          return "malformed reply";
+        }
+        const auto* error = static_cast<const nlmsgerr*>(NLMSG_DATA(header));
+        return error->error ? std::generic_category().message(-error->error)
+                            : end();
+      }
+      if (header->nlmsg_type == RTM_NEWROUTE && !found &&
+          header->nlmsg_len >= NLMSG_LENGTH(sizeof(rtmsg))) {
+        parse_route(header, route);
+        found = true;
+      }
+      if (!(header->nlmsg_flags & NLM_F_MULTI)) {
+        return end();
+      }
+    }
+  }
+}
+
+// The route to an address, looked up like "ip route get" does in the calling
+// thread's network namespace.
+[[maybe_unused]] Route route_to(int family, const std::string& address) {
+  Route route;
+  struct {
+    nlmsghdr header;
+    rtmsg message;
+    rtattr dst;
+    in6_addr address;
+  } request{};
+  const size_t address_len = family == AF_INET ? sizeof(in_addr)
+      : family == AF_INET6                     ? sizeof(in6_addr)
+                                               : 0;
+  if (address_len == 0) {
+    route.error = fmt::format("Unsupported address family {}", family);
+    return route;
+  }
+  if (inet_pton(family, address.c_str(), &request.address) != 1) {
+    route.error = fmt::format("Invalid address \"{}\"", address);
+    return route;
+  }
+  request.header.nlmsg_len =
+      NLMSG_SPACE(sizeof(rtmsg)) + RTA_LENGTH(address_len);
+  request.header.nlmsg_type = RTM_GETROUTE;
+  request.header.nlmsg_flags = NLM_F_REQUEST;
+  request.header.nlmsg_seq = kRouteSeq;
+  request.message.rtm_family = family;
+  request.message.rtm_dst_len = address_len * 8;
+  request.message.rtm_flags = RTM_F_LOOKUP_TABLE;
+  request.dst.rta_type = RTA_DST;
+  request.dst.rta_len = RTA_LENGTH(address_len);
+  const int sock = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (sock < 0) {
+    route.error = with_errno("Failed to open a netlink socket");
+    return route;
+  }
+  sockaddr_nl kernel{};
+  kernel.nl_family = AF_NETLINK;
+  const bool sent = sendto(
+                        sock,
+                        &request,
+                        request.header.nlmsg_len,
+                        0,
+                        reinterpret_cast<const sockaddr*>(&kernel),
+                        sizeof(kernel)) >= 0;
+  const auto error = sent ? receive_route(sock, route)
+                          : with_errno("failed to send the request");
+  close(sock);
+  if (!error.empty()) {
+    route.error =
+        fmt::format("Failed to look up the route to {}: {}", address, error);
+  }
+  return route;
 }
 
 struct NetnsLink {

@@ -694,6 +694,56 @@ TEST(NodeModeTest, NetnsLog_GoneNetns_LoggedAgain) {
   EXPECT_TRUE(log.should_log("pod2", "error", now + 1s));
 }
 
+TEST(RouteTest, Loopback_LocalOnLo) {
+  const int lo = static_cast<int>(if_nametoindex("lo"));
+  for (const auto& [family, address] : std::vector<std::pair<int, std::string>>{
+           {AF_INET, "127.0.0.1"}, {AF_INET6, "::1"}}) {
+    SCOPED_TRACE(address);
+    const auto route = route_to(family, address);
+    EXPECT_EQ(route.error, "");
+    EXPECT_EQ(route.ifindex, lo);
+    EXPECT_EQ(route.type, RTN_LOCAL);
+    EXPECT_FALSE(route.gateway);
+  }
+}
+
+TEST(RouteTest, UnsupportedFamilyOrMalformedAddress_Error) {
+  EXPECT_EQ(
+      route_to(AF_UNIX, "127.0.0.1").error,
+      fmt::format("Unsupported address family {}", AF_UNIX));
+  for (const auto& [family, address] : std::vector<std::pair<int, std::string>>{
+           {AF_INET, "::1"},
+           {AF_INET6, "127.0.0.1"},
+           {AF_INET, "192.0.2.300"}}) {
+    SCOPED_TRACE(address);
+    EXPECT_EQ(
+        route_to(family, address).error,
+        fmt::format("Invalid address \"{}\"", address));
+  }
+}
+
+TEST(RouteTest, ErrorReply_Message) {
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds), 0);
+  struct {
+    nlmsghdr header;
+    nlmsgerr error;
+  } reply{};
+  reply.header.nlmsg_len = sizeof(reply);
+  reply.header.nlmsg_type = NLMSG_ERROR;
+  reply.header.nlmsg_seq = kRouteSeq;
+  reply.error.error = -ENETUNREACH;
+  ASSERT_EQ(
+      send(fds[1], &reply, sizeof(reply), 0),
+      static_cast<ssize_t>(sizeof(reply)));
+  Route route;
+  EXPECT_EQ(
+      receive_route(fds[0], route),
+      std::generic_category().message(ENETUNREACH));
+  close(fds[0]);
+  close(fds[1]);
+}
+
 class UpdateLinkTest : public ::testing::Test {
  protected:
   void SetUp() override {
