@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 #include "bpfdns/dns.shared.h"
@@ -436,7 +438,8 @@ class DnsBpfTest : public ::testing::Test {
     return result;
   }
 
-  static RunResult testRun(int progFd, const std::vector<uint8_t>& pkt) {
+  static RunResult
+  testRun(int progFd, const std::vector<uint8_t>& pkt, __u32 flags = 0) {
     EXPECT_GT(progFd, 0);
 
     std::vector<uint8_t> out(pkt.size() + 4096, 0);
@@ -448,6 +451,7 @@ class DnsBpfTest : public ::testing::Test {
     opts.data_out = out.data();
     opts.data_size_out = static_cast<__u32>(out.size());
     opts.repeat = 1;
+    opts.flags = flags;
 
     int rc = bpf_prog_test_run_opts(progFd, &opts);
     EXPECT_EQ(rc, 0) << "bpf_prog_test_run failed: " << strerror(errno);
@@ -463,8 +467,8 @@ class DnsBpfTest : public ::testing::Test {
   }
 
   // For replies that XDP's headroom limit cuts short
-  RunResult runTc(const std::vector<uint8_t>& pkt) {
-    return testRun(bpf_program__fd(tcSkel_->progs.tcx_dns), pkt);
+  RunResult runTc(const std::vector<uint8_t>& pkt, __u32 flags = 0) {
+    return testRun(bpf_program__fd(tcSkel_->progs.tcx_dns), pkt, flags);
   }
 
   // The answers' addresses in order, from a reply to an IPv6 query
@@ -1738,4 +1742,290 @@ TEST_F(DnsRrsetTest, Response_NxDomain_UnlistedSrvNameInZone) {
   ASSERT_EQ(result.retval, XDP_TX);
   EXPECT_EQ(readU16(result.data_out, kDnsOff + 2) & 0xf, kDnsRcodeNxDomain);
   EXPECT_EQ(readU16(result.data_out, kDnsOff + 6), 0);
+}
+
+// --- Redirect ---
+
+#ifndef BPF_F_TEST_SKB_CHECKSUM_COMPLETE
+#define BPF_F_TEST_SKB_CHECKSUM_COMPLETE (1U << 2)
+#endif
+
+namespace {
+
+constexpr uint16_t kTargetPort = 5353;
+constexpr uint16_t kDnsTypeTxt = 16;
+// A server and the queries to it without a reply
+using Flow = std::pair<std::string, uint32_t>;
+
+size_t l3LenOf(const std::vector<uint8_t>& pkt) {
+  return readU16(pkt, offsetof(struct ethhdr, h_proto)) == ETH_P_IP
+      ? sizeof(struct iphdr)
+      : sizeof(struct ipv6hdr);
+}
+
+// Sets the IPv4 header checksum, and the UDP checksum if udp is set.
+std::vector<uint8_t> withChecksums(std::vector<uint8_t> pkt, bool udp = true) {
+  const size_t l3Len = l3LenOf(pkt);
+  if (l3Len == sizeof(struct iphdr)) {
+    const size_t off = sizeof(struct ethhdr) + offsetof(struct iphdr, check);
+    writeU16(pkt, off, 0);
+    writeU16(pkt, off, ~onesComplementSum(pkt, sizeof(struct ethhdr), l3Len));
+  }
+  if (udp) {
+    const size_t off =
+        sizeof(struct ethhdr) + l3Len + offsetof(struct udphdr, check);
+    writeU16(pkt, off, 0);
+    const uint16_t check = ~udpChecksumSum(pkt, l3Len);
+    writeU16(pkt, off, check ? check : 0xffff);
+  }
+  return pkt;
+}
+
+std::vector<uint8_t> query(const std::string& name, uint16_t type = 1) {
+  return withChecksums(buildDnsQueryPacket(name, type));
+}
+
+// The packet from (side 0) or to (side 1) another address and port, with new
+// checksums, except for a UDP checksum of 0
+std::vector<uint8_t> readdressed(
+    std::vector<uint8_t> pkt,
+    int side,
+    const std::string& address,
+    uint16_t port) {
+  const size_t udpOff = sizeof(struct ethhdr) + l3LenOf(pkt);
+  const bool v4 = l3LenOf(pkt) == sizeof(struct iphdr);
+  const size_t addrLen = v4 ? 4 : 16;
+  // Both IP headers end with the source and destination addresses.
+  const size_t addrOff = udpOff - (2 - side) * addrLen;
+  EXPECT_EQ(
+      inet_pton(v4 ? AF_INET : AF_INET6, address.c_str(), &pkt[addrOff]), 1);
+  writeU16(pkt, udpOff + 2 * side, port);
+  return withChecksums(pkt, readU16(pkt, udpOff + 6) != 0);
+}
+
+} // namespace
+
+class DnsRedirectTest : public DnsRrsetTest {
+ protected:
+  void SetUp() override {
+    DnsRrsetTest::SetUp();
+    if (!tcSkel_) {
+      GTEST_SKIP() << "TCX needs Linux 6.6";
+    }
+  }
+
+  // Sends names under example.net to 192.0.2.53 and 2001:db8::53 on port.
+  static dns_redirect_config redirectConfig(uint16_t port = kTargetPort) {
+    dns_redirect_config config{};
+    const auto suffix = encodeDnsName("example.net");
+    config.suffix_len = suffix.size();
+    std::copy(suffix.begin(), suffix.end(), config.suffix);
+    inet_pton(AF_INET6, "::ffff:192.0.2.53", config.targets[0].addr);
+    inet_pton(AF_INET6, "2001:db8::53", config.targets[1].addr);
+    for (auto& target : config.targets) {
+      target.port = htons(port);
+      target.up = 1;
+    }
+    return config;
+  }
+
+  void setRedirect(const dns_redirect_config& config, bpf_map* map = nullptr) {
+    const uint32_t key = 0;
+    const int fd = bpf_map__fd(map ? map : skel_->maps.dns_redirect);
+    ASSERT_EQ(bpf_map_update_elem(fd, &key, &config, BPF_ANY), 0);
+  }
+
+  // Runs tcx_dns on a CHECKSUM_NONE skb and, where the kernel checks skb->csum,
+  // on a CHECKSUM_COMPLETE one, without the flow of the first run.
+  RunResult runChecked(const std::vector<uint8_t>& pkt) {
+    auto result = runTc(pkt);
+    if (checksumComplete_) {
+      const int fd = bpf_map__fd(skel_->maps.dns_redirect_flows);
+      dns_redirect_key key{};
+      while (bpf_map_get_next_key(fd, nullptr, &key) == 0) {
+        EXPECT_EQ(bpf_map_delete_elem(fd, &key), 0);
+      }
+      const auto complete = runTc(pkt, BPF_F_TEST_SKB_CHECKSUM_COMPLETE);
+      EXPECT_EQ(complete.retval, result.retval) << "CHECKSUM_COMPLETE";
+      EXPECT_EQ(complete.data_out, result.data_out) << "CHECKSUM_COMPLETE";
+    }
+    return result;
+  }
+
+  // Only the destination changes, to the target of the query's family.
+  void expectRedirected(
+      const std::vector<uint8_t>& pkt,
+      int retval = TC_ACT_UNSPEC) {
+    const auto result = runChecked(pkt);
+    EXPECT_EQ(result.retval, retval);
+    const bool v4 = l3LenOf(pkt) == sizeof(struct iphdr);
+    const auto target = v4 ? "192.0.2.53" : "2001:db8::53";
+    EXPECT_EQ(result.data_out, readdressed(pkt, 1, target, kTargetPort));
+  }
+
+  void expectPassed(const std::vector<uint8_t>& pkt) {
+    const auto result = runTc(pkt);
+    EXPECT_EQ(result.retval, TC_ACT_UNSPEC);
+    EXPECT_EQ(result.data_out, pkt);
+  }
+
+  // The flow from client port 12345 with ID 0x1234
+  std::optional<Flow> flowOf(const std::string& client) {
+    dns_redirect_key key{};
+    inet_pton(AF_INET6, client.c_str(), key.client);
+    key.client_port = htons(kClientPort);
+    key.trans_id = htons(0x1234);
+    dns_redirect_flow flow{};
+    if (bpf_map_lookup_elem(
+            bpf_map__fd(skel_->maps.dns_redirect_flows), &key, &flow)) {
+      return std::nullopt;
+    }
+    char server[INET6_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET6, flow.server, server, sizeof(server));
+    return Flow{server, flow.outstanding};
+  }
+
+  static uint64_t redirectedCount(struct bpf_map* stats) {
+    const uint32_t key = 0; // DNS_REDIRECT_STATS_REDIRECTED_KEY
+    std::vector<uint64_t> perCpu(libbpf_num_possible_cpus());
+    EXPECT_EQ(bpf_map_lookup_elem(bpf_map__fd(stats), &key, perCpu.data()), 0);
+    return std::accumulate(perCpu.begin(), perCpu.end(), uint64_t{0});
+  }
+
+  const bool checksumComplete_ = kernelAtLeast(6, 11);
+};
+
+TEST_F(DnsRedirectTest, Redirect_Ipv6AndIpv4_Reroute) {
+  setRedirect(redirectConfig());
+  const auto ipv6 = query("www.example.net");
+  expectRedirected(ipv6);
+  EXPECT_EQ(flowOf("fd00::1"), Flow("fd00::2", 1));
+  expectRedirected(withChecksums(toIpv4(ipv6)));
+  EXPECT_EQ(flowOf("::ffff:10.0.0.1"), Flow("::ffff:10.0.0.2", 1));
+  auto config = redirectConfig();
+  config.reroute = 1;
+  setRedirect(config);
+  expectRedirected(ipv6, TC_ACT_REDIRECT);
+}
+
+TEST_F(DnsRedirectTest, Redirect_Ipv4ZeroUdpChecksumStaysZero) {
+  setRedirect(redirectConfig());
+  expectRedirected(withChecksums(
+      toIpv4(buildDnsQueryPacket("www.example.net", kDnsQueryTypeA)), false));
+}
+
+TEST_F(DnsRedirectTest, Redirect_NamesUnderSuffixOnly) {
+  setRedirect(redirectConfig());
+  for (const std::string name :
+       {"example.net", "WWW.Example.NET", "a.b.c.d.example.net"}) {
+    SCOPED_TRACE(name);
+    expectRedirected(query(name));
+  }
+  for (const std::string name :
+       {"xexample.net", "example.net.org", "net", "a\007example.net"}) {
+    SCOPED_TRACE(name);
+    expectPassed(query(name));
+  }
+}
+
+TEST_F(DnsRedirectTest, Redirect_AfterListedNamesAndRrsets) {
+  setRedirect(redirectConfig());
+  addDnsRecord("www.example.net", {htonl(0xC0000201)}, {});
+  addRrset("_http._tcp.www.example.net", kDnsTypeSrv, {srvRecord(80)});
+  EXPECT_EQ(runProgram(query("www.example.net")).retval, XDP_TX);
+  EXPECT_EQ(
+      runProgram(query("_http._tcp.www.example.net", kDnsTypeSrv)).retval,
+      XDP_TX);
+  expectRedirected(query("www.example.net", kDnsQueryTypeMX));
+}
+
+TEST_F(DnsRedirectTest, Redirect_AfterZone) {
+  setRedirect(redirectConfig());
+  setZone("example.net");
+  EXPECT_EQ(runProgram(query("www.example.net")).retval, XDP_TX);
+  setZone("example.internal");
+  expectRedirected(query("www.example.net"));
+}
+
+TEST_F(DnsRedirectTest, Redirect_QueriesWithoutAnswers) {
+  setRedirect(redirectConfig());
+  setZone("example.net");
+  addDnsRecord("ext.example.net", {}, {}, kDnsTTL, DNS_RECORD_PASS);
+  expectRedirected(query("ext.example.net"));
+  // No record of the rrset fits in a reply.
+  const std::vector<uint8_t> text(500, 'x');
+  addRrset("txt.example.net", kDnsTypeTxt, {rrsetRecord(kDnsTypeTxt, text)});
+  expectRedirected(query("txt.example.net", kDnsTypeTxt));
+  addDnsRecord("www.example.net", {htonl(0xC0000201)}, {});
+  auto edns = buildDnsQueryPacket("www.example.net", kDnsQueryTypeA, 1);
+  edns[queryOptOff("www.example.net") + 6] = 1; // EDNS version 1
+  expectRedirected(withChecksums(edns));
+  setExpiresNs(monotonicNs() - kNsPerSec);
+  expectRedirected(query("www.example.net"));
+  expectPassed(query("www.example.com"));
+}
+
+TEST_F(DnsRedirectTest, PassThrough_RedirectOff) {
+  const auto pkt = query("www.example.net");
+  std::vector<dns_redirect_config> configs(3, redirectConfig());
+  configs[0].targets[1].port = 0;
+  configs[1].targets[1].up = 0;
+  configs[2].expires_ns = monotonicNs() - kNsPerSec;
+  for (const auto& config : configs) {
+    setRedirect(config);
+    expectPassed(pkt);
+  }
+  setRedirect(configs[0]);
+  expectRedirected(withChecksums(toIpv4(pkt)));
+  setRedirect(redirectConfig());
+  filterServers({"fd00::3"});
+  expectPassed(pkt);
+}
+
+TEST_F(DnsRedirectTest, PassThrough_FromOrToTarget) {
+  setRedirect(redirectConfig());
+  const auto pkt = query("www.example.net");
+  expectPassed(readdressed(pkt, 0, "2001:db8::53", kClientPort));
+  // To the target's address on another port than the target's
+  const auto toTargetAddress = readdressed(pkt, 1, "2001:db8::53", kDnsPort);
+  expectRedirected(toTargetAddress);
+  EXPECT_EQ(flowOf("fd00::1"), Flow("2001:db8::53", 1));
+  setRedirect(redirectConfig(kDnsPort));
+  expectPassed(toTargetAddress);
+}
+
+TEST_F(DnsRedirectTest, Redirect_SameKeyTwice_BothCount_NotByXdp) {
+  setRedirect(redirectConfig());
+  const auto pkt = query("www.example.net");
+  EXPECT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  EXPECT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  expectPassed(query("www.example.com"));
+  EXPECT_EQ(flowOf("fd00::1"), Flow("fd00::2", 2));
+  EXPECT_EQ(redirectedCount(skel_->maps.dns_redirect_stats), 2);
+  const auto xdp = runXdp(pkt);
+  EXPECT_EQ(xdp.retval, XDP_PASS);
+  EXPECT_EQ(xdp.data_out, pkt);
+}
+
+// A loader on the host device, with maps of its own, after one in the pod
+TEST_F(DnsRedirectTest, PassThrough_HostLoaderAfterPodLoader) {
+  for (const uint16_t port : {kTargetPort, kDnsPort}) {
+    SCOPED_TRACE(port);
+    std::unique_ptr<dns_tc_bpf, decltype(&dns_tc_bpf__destroy)> host(
+        dns_tc_bpf__open_and_load(), dns_tc_bpf__destroy);
+    ASSERT_NE(host, nullptr);
+    auto config = redirectConfig(port);
+    setRedirect(config);
+    config.reroute = 1;
+    setRedirect(config, host->maps.dns_redirect);
+    const auto pod = runTc(query("www.example.net"));
+    ASSERT_EQ(pod.retval, TC_ACT_UNSPEC);
+    const int hostFd = bpf_program__fd(host->progs.tcx_dns);
+    const auto result = testRun(hostFd, pod.data_out);
+    EXPECT_EQ(result.retval, TC_ACT_UNSPEC);
+    EXPECT_EQ(result.data_out, pod.data_out);
+    EXPECT_EQ(
+        testRun(hostFd, query("www.example.net")).retval, TC_ACT_REDIRECT);
+    EXPECT_EQ(redirectedCount(host->maps.dns_redirect_stats), 1);
+  }
 }
