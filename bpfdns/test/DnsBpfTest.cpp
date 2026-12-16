@@ -1355,3 +1355,111 @@ TEST_F(DnsBpfTest, Response_AAAA_XdpWithinHeadroom) {
       static_cast<uint32_t>(encodeDnsName("web.ns.svc.cluster.local").size()));
   EXPECT_EQ(result.data_out.size(), pkt.size() + 6 * kAnswerV6Size);
 }
+
+// --- EDNS ---
+
+namespace {
+
+// The OPT record of a reply: root name, type 41, 1232 bytes, version 0
+const std::vector<uint8_t> kReplyOpt{0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0};
+
+// The offset of the OPT record that buildDnsQueryPacket adds to a query
+size_t queryOptOff(const std::string& domain) {
+  return sizeof(struct ethhdr) + sizeof(struct ipv6hdr) +
+      sizeof(struct udphdr) + kDnsHeaderSize + encodeDnsName(domain).size() +
+      kDnsQueryInfoSize;
+}
+
+} // namespace
+
+TEST_F(DnsBpfTest, Response_AAAA_Edns_AllAnswersAndOpt) {
+  if (!tcSkel_) {
+    GTEST_SKIP() << "tcx_dns needs Linux 6.6 or newer";
+  }
+  const std::string name = "web.ns.svc.cluster.local";
+  const auto addresses = ipv6Addresses(MAX_RECORDS);
+  addDnsRecord(name, {}, addresses);
+  // Advertises 4096 bytes, of which bpfdns uses 1232
+  const auto pkt = buildDnsQueryPacket(name, kDnsQueryTypeAAAA, 1);
+  const auto result = runTc(pkt);
+  ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+  const auto dnameLen = encodeDnsName(name).size();
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      MAX_RECORDS,
+      static_cast<uint32_t>(dnameLen),
+      sizeof(struct ipv6hdr),
+      0,
+      1);
+  EXPECT_EQ(
+      result.data_out.size(),
+      kDnsOff + kDnsHeaderSize + dnameLen + kDnsQueryInfoSize +
+          MAX_RECORDS * kAnswerV6Size + kOptSize);
+  EXPECT_TRUE(
+      std::equal(
+          kReplyOpt.begin(),
+          kReplyOpt.end(),
+          result.data_out.end() - kOptSize));
+  // From the transaction ID, 0x1234, which is 20 modulo 32, onward
+  EXPECT_EQ(
+      answerAddresses(result.data_out, dnameLen).front(),
+      toBytes(addresses[20]));
+}
+
+TEST_F(DnsBpfTest, Response_AAAA_Edns_ClientUdpSize) {
+  if (!tcSkel_) {
+    GTEST_SKIP() << "tcx_dns needs Linux 6.6 or newer";
+  }
+  const std::string name = "web.ns.svc.cluster.local";
+  addDnsRecord(name, {}, ipv6Addresses(MAX_RECORDS));
+  auto pkt = buildDnsQueryPacket(name, kDnsQueryTypeAAAA, 1);
+  const auto dnameLen = static_cast<uint32_t>(encodeDnsName(name).size());
+  // (700 - 12 - 26 - 4 - 11) / 28 answers fit in 700 bytes, and sizes below
+  // 512 count as 512.
+  for (const auto& [udpSize, answers] :
+       std::vector<std::pair<uint16_t, uint32_t>>{{700, 23}, {100, 16}}) {
+    SCOPED_TRACE(udpSize);
+    writeU16(pkt, queryOptOff(name) + 3, udpSize);
+    const auto result = runTc(pkt);
+    ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+    verifyDnsResponse(
+        result.data_out,
+        kDnsQueryTypeAAAA,
+        answers,
+        dnameLen,
+        sizeof(struct ipv6hdr),
+        0,
+        1);
+  }
+}
+
+TEST_F(DnsBpfTest, Response_NxDomain_Edns) {
+  setZone("example.internal");
+  const auto pkt =
+      buildDnsQueryPacket("ftp.example.internal", kDnsQueryTypeA, 1);
+  const auto result = runProgram(pkt);
+  ASSERT_EQ(result.retval, XDP_TX);
+  const auto dnameLen = encodeDnsName("ftp.example.internal").size();
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      0,
+      static_cast<uint32_t>(dnameLen),
+      sizeof(struct ipv6hdr),
+      kDnsRcodeNxDomain,
+      1);
+  EXPECT_EQ(
+      result.data_out.size(),
+      kDnsOff + kDnsHeaderSize + dnameLen + kDnsQueryInfoSize + kOptSize);
+}
+
+TEST_F(DnsBpfTest, PassThrough_EdnsVersion1) {
+  addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 1);
+  // The version follows the root name, type, UDP size and extended RCODE.
+  pkt[queryOptOff("example.com") + 6] = 1;
+  const auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
