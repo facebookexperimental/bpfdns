@@ -184,6 +184,16 @@ void storeAddress(__u32& record, const in_addr& addr) {
   record = addr.s_addr;
 }
 
+// The BPF programs look up queries with their ASCII letters in lowercase.
+std::string lowercase(std::string name) {
+  for (auto& c : name) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c | 0x20);
+    }
+  }
+  return name;
+}
+
 void storeAddress(__u8 (&record)[16], const in6_addr& addr) {
   std::copy_n(addr.s6_addr, sizeof(addr.s6_addr), record);
 }
@@ -323,7 +333,7 @@ std::optional<std::string> load_map_from_json(int map_fd) {
         hostname.find("..") != std::string::npos) {
       return fmt::format("Invalid DNS name: \"{}\"\n", hostname);
     }
-    const auto packet = convert_fqdn(hostname);
+    const auto packet = convert_fqdn(lowercase(hostname));
     if (!packet.has_value()) {
       return "Failed to convert FQDN to DNS packet: " + hostname;
     }

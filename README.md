@@ -24,9 +24,9 @@ queries for any other name pass through unchanged.
 - `A` and `AAAA` queries of class `IN` with opcode `QUERY` only; other packets
   pass through. A listed name without records of the asked type gets an empty
   answer.
-- Up to 2 `A` and 2 `AAAA` records per name and 10000 names. Names are matched
-  exactly (case-sensitive), so a query for `EXAMPLE.com` does not match
-  `example.com` and passes through.
+- Up to 2 `A` and 2 `AAAA` records per name and 10000 names. Names match
+  regardless of the case of their ASCII letters, and the reply repeats the
+  question as asked.
 
 ## Security considerations
 
@@ -38,9 +38,8 @@ queries for any other name pass through unchanged.
   addresses.
 - Whoever can write the names file or the directory of the pinned maps controls
   the answers; make both writable by root only.
-- Matching is case-sensitive and UDP-only, so bpfdns cannot force its answers
-  on clients: a client gets the real ones by changing the case of a name or by
-  using TCP or DNS over HTTPS.
+- bpfdns answers only over UDP, so it cannot force its answers on clients: a
+  client gets the real ones over TCP or DNS over HTTPS.
 - Answers are not signed, and replies carry no EDNS record.
 
 ## Requirements

@@ -110,6 +110,20 @@ static __always_inline bool is_dns_packet(struct udphdr* uh) {
   return uh->dest == bpf_htons(53);
 }
 
+// Lowercases the ASCII letters among 8 bytes of a name. Bit 7 of each byte of
+// ge_a is set if the byte is 'A' or above, and of gt_z if it is above 'Z'; no
+// sum carries into the next byte. Bytes from 0x80, such as UTF-8, and label
+// lengths, which are below 'A', stay as they are.
+static __always_inline __u64 fold_case(__u64 word) {
+  const __u64 ones = 0x0101010101010101ULL;
+  const __u64 high_bits = ones * 0x80;
+  const __u64 low_bits = word & ~high_bits;
+  const __u64 ge_a = low_bits + ones * (0x80 - 'A');
+  const __u64 gt_z = low_bits + ones * (0x7f - 'Z');
+  const __u64 upper = (ge_a ^ gt_z) & ~word & high_bits;
+  return word | (upper >> 2);
+}
+
 static __always_inline bool answers_expired(void) {
   __u32 zero = 0;
   struct dns_config* config = bpf_map_lookup_elem(&dns_config, &zero);
@@ -447,8 +461,10 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
     return RESULT_SKIP;
 
   __u32 zero = 0;
+  __u32 one = 1;
   __u64* name_buf = bpf_map_lookup_elem(&dns_name_buf, &zero);
-  if (!name_buf)
+  __u64* key = bpf_map_lookup_elem(&dns_name_buf, &one);
+  if (!name_buf || !key)
     return RESULT_SKIP;
   __builtin_memset(name_buf, 0, MAX_SUPPORTED_FQDN_LEN);
   char* dns_name = (char*)name_buf;
@@ -465,7 +481,10 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   if (dname_len >= MAX_SUPPORTED_FQDN_LEN || dname_len == 0)
     return RESULT_SKIP;
 
-  struct dns_record* record = bpf_map_lookup_elem(&dns_map, dns_name);
+  // The reply repeats the name as asked.
+  for (int i = 0; i < MAX_SUPPORTED_FQDN_LEN / 8; i++)
+    key[i] = fold_case(name_buf[i]);
+  struct dns_record* record = bpf_map_lookup_elem(&dns_map, key);
   if (!record)
     return RESULT_SKIP;
 

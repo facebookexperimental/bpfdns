@@ -41,12 +41,13 @@ struct {
   __type(value, __u8);
 } dns_servers SEC(".maps");
 
-// The query name, which doesn't fit on the BPF stack
+// The query name as asked (0) and in lowercase (1), which don't fit on the BPF
+// stack
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __type(key, __u32);
   __type(value, __u64[MAX_SUPPORTED_FQDN_LEN / 8]);
-  __uint(max_entries, 1);
+  __uint(max_entries, 2);
 } dns_name_buf SEC(".maps");
 
 static __always_inline void update_stats(__u32 is_v4_query) {
