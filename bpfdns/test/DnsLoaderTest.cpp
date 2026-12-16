@@ -22,6 +22,7 @@ namespace {
 constexpr int kConfigFd = 43;
 constexpr int kLinkFd = 44;
 constexpr int kRrsetsFd = 45;
+constexpr int kRedirectFd = 46;
 
 struct LinkUpdate {
   int link_fd;
@@ -34,6 +35,7 @@ struct LinkUpdate {
 std::map<DnsKey, dns_record> entries;
 std::map<std::pair<DnsKey, uint16_t>, dns_rrset> rrsets;
 dns_config config{};
+dns_redirect_config redirect_config{};
 // The number of entries when config was last written
 size_t entries_at_config_write = 0;
 int update_error = 0;
@@ -116,6 +118,10 @@ extern "C" int __wrap_bpf_map_update_elem(
   if (fd == kConfigFd) {
     config = *static_cast<const dns_config*>(value);
     entries_at_config_write = entries.size();
+    return 0;
+  }
+  if (fd == kRedirectFd) {
+    redirect_config = *static_cast<const dns_redirect_config*>(value);
     return 0;
   }
   if (fd == kRrsetsFd) {
@@ -1136,5 +1142,235 @@ TEST_F(DnsLoaderTest, Load_Pass_Invalid) {
     EXPECT_TRUE(loadWithRrsets(invalid));
     EXPECT_TRUE(entries.empty());
     EXPECT_TRUE(rrsets.empty());
+  }
+}
+
+namespace {
+dns_redirect_target redirectTarget(const char* ipv6, uint16_t port) {
+  dns_redirect_target target{};
+  EXPECT_EQ(inet_pton(AF_INET6, ipv6, target.addr), 1) << ipv6;
+  target.port = htons(port);
+  target.up = 1;
+  return target;
+}
+
+using RedirectTargets = std::array<dns_redirect_target, 2>;
+
+bool sameTargets(
+    const RedirectTargets& actual,
+    const RedirectTargets& expected) {
+  return memcmp(actual.data(), expected.data(), sizeof(expected)) == 0;
+}
+
+// Labels of 63 bytes and one of last_label bytes
+std::string longName(size_t last_label) {
+  const std::string label(63, 'a');
+  return label + "." + label + "." + label + "." + std::string(last_label, 'b');
+}
+} // namespace
+
+TEST(RedirectFlagsTest, ParseRedirectTo_TargetPerFamilyWithPort53ByDefault) {
+  const auto v4 = redirectTarget("::ffff:192.0.2.53", 53);
+  const auto v6 = redirectTarget("2001:db8::53", 53);
+  const dns_redirect_target none{};
+  for (const auto& [list, expected] :
+       std::vector<std::pair<std::string, RedirectTargets>>{
+           {"192.0.2.53", {v4, none}},
+           {"192.0.2.53:5353",
+            {redirectTarget("::ffff:192.0.2.53", 5353), none}},
+           {"[2001:db8::53]", {none, v6}},
+           {"[2001:db8::53]:65535",
+            {none, redirectTarget("2001:db8::53", 65535)}},
+           {"[2001:db8::53],192.0.2.53", {v4, v6}},
+           {"169.254.20.10:1",
+            {redirectTarget("::ffff:169.254.20.10", 1), none}},
+       }) {
+    SCOPED_TRACE(list);
+    EXPECT_TRUE(sameTargets(parse_redirect_to(list), expected));
+  }
+}
+
+TEST(RedirectFlagsTest, ParseRedirectTo_Invalid_Throws) {
+  for (const auto* list :
+       {"dns.example.net",
+        "dns.example.net:53",
+        "2001:db8::53",
+        "[2001:db8::53",
+        "[2001:db8::53]5353",
+        "[192.0.2.53]",
+        "192.0.2.53:0",
+        "192.0.2.53:65536",
+        "192.0.2.53:x",
+        "192.0.2.53:",
+        "[2001:db8::53]:0",
+        "192.0.2.53,192.0.2.54",
+        "[2001:db8::53],[2001:db8::54]:5353",
+        "0.0.0.0",
+        "[::]",
+        "127.0.0.53",
+        "[::1]",
+        "224.0.0.251",
+        "[ff02::fb]",
+        "[fe80::53]",
+        "[::ffff:192.0.2.53]",
+        "",
+        "192.0.2.53,",
+        ",[2001:db8::53]"}) {
+    SCOPED_TRACE(list);
+    EXPECT_THROW(parse_redirect_to(list), std::runtime_error);
+  }
+}
+
+TEST(RedirectFlagsTest, ParseRedirectSuffix_LowercaseWireFormat) {
+  EXPECT_EQ(parse_redirect_suffix("Example.NET."), wireName("example.net"));
+  EXPECT_EQ(parse_redirect_suffix("example.net"), wireName("example.net"));
+  EXPECT_EQ(parse_redirect_suffix(longName(61)).size(), 255);
+}
+
+TEST(RedirectFlagsTest, ParseRedirectSuffix_Invalid_Throws) {
+  for (const auto& suffix : std::vector<std::string>{
+           "",
+           ".",
+           ".example.net",
+           "example..net",
+           "example.net..",
+           std::string(64, 'a') + ".net",
+           longName(62)}) {
+    SCOPED_TRACE(suffix);
+    EXPECT_THROW(parse_redirect_suffix(suffix), std::runtime_error);
+  }
+}
+
+class RedirectFlagsCheckTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    FLAGS_redirect_suffix = "example.net";
+    FLAGS_redirect_to = "192.0.2.53";
+    FLAGS_attach_point = "tc";
+    FLAGS_pin_dir = "";
+    FLAGS_tc_device_name = "eth0";
+    FLAGS_dns_servers = "192.0.2.1";
+  }
+  gflags::FlagSaver flags_;
+};
+
+TEST_F(RedirectFlagsCheckTest, DeviceMode_Accepted) {
+  EXPECT_NO_THROW(check_redirect_flags());
+  FLAGS_dns_servers = "";
+  EXPECT_NO_THROW(check_redirect_flags());
+  FLAGS_redirect_suffix = FLAGS_redirect_to = "";
+  EXPECT_NO_THROW(check_redirect_flags());
+}
+
+TEST_F(RedirectFlagsCheckTest, OneFlagXdpOrNodeMode_Throws) {
+  FLAGS_redirect_to = "";
+  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
+  FLAGS_redirect_to = "192.0.2.53";
+  FLAGS_redirect_suffix = "";
+  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
+  FLAGS_redirect_suffix = "example.net";
+  FLAGS_attach_point = "xdp";
+  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
+  FLAGS_attach_point = "tc";
+  FLAGS_pin_dir = "/sys/fs/bpf/bpfdns";
+  try {
+    check_redirect_flags();
+    ADD_FAILURE() << "--pin_dir and --tc_device_name accepted";
+  } catch (const std::runtime_error& ex) {
+    EXPECT_STREQ(
+        ex.what(),
+        "--redirect_suffix does not go with --pin_dir and --tc_device_name");
+  }
+  FLAGS_tc_device_name = "";
+  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
+}
+
+TEST_F(RedirectFlagsCheckTest, NamesFile_OptionalOnlyWithRedirectInDeviceMode) {
+  FLAGS_json_file_path = "";
+  EXPECT_FALSE(load_map_from_json(42, kConfigFd));
+  FLAGS_pin_dir = "/sys/fs/bpf/bpfdns";
+  EXPECT_TRUE(load_map_from_json(42, kConfigFd));
+  FLAGS_pin_dir = "";
+  FLAGS_redirect_suffix = FLAGS_redirect_to = "";
+  EXPECT_TRUE(load_map_from_json(42, kConfigFd));
+}
+
+TEST(RedirectConfigTest, WriteRedirect_SuffixTargetsAndReroute) {
+  const auto suffix = wireName("example.net");
+  const RedirectTargets targets{
+      redirectTarget("::ffff:192.0.2.53", 5353),
+      redirectTarget("2001:db8::53", 53)};
+  redirect_config = {};
+  redirect_config.expires_ns = 5;
+  ASSERT_TRUE(write_redirect(kRedirectFd, {suffix, targets}, true));
+  dns_redirect_config expected{};
+  expected.suffix_len = suffix.size();
+  expected.reroute = 1;
+  std::copy(suffix.begin(), suffix.end(), expected.suffix);
+  std::copy(targets.begin(), targets.end(), expected.targets);
+  EXPECT_EQ(memcmp(&redirect_config, &expected, sizeof(expected)), 0);
+}
+
+TEST(RedirectConfigTest, RedirectFlowsSize_256PerCpuFrom65536To262144) {
+  EXPECT_EQ(redirect_flows_size(1), 65536);
+  EXPECT_EQ(redirect_flows_size(256), 65536);
+  EXPECT_EQ(redirect_flows_size(512), 131072);
+  EXPECT_EQ(redirect_flows_size(1024), 262144);
+  EXPECT_EQ(redirect_flows_size(8192), 262144);
+}
+
+TEST(RedirectConfigTest, ZoneContains_SuffixOrItsParent) {
+  const auto suffix = wireName("example.net");
+  EXPECT_TRUE(zone_contains(wireName("example.net"), suffix));
+  EXPECT_TRUE(zone_contains(wireName("net"), suffix));
+  EXPECT_FALSE(zone_contains(wireName("svc.example.net"), suffix));
+  EXPECT_FALSE(zone_contains(wireName("example.org"), suffix));
+  EXPECT_FALSE(zone_contains({}, suffix));
+}
+
+TEST(RedirectConfigTest, RedirectStalled_TenQueriesWithoutRestoredReplies) {
+  const RedirectCounts before{100, 90, 0, 0, 0};
+  EXPECT_TRUE(redirect_stalled(before, {110, 90, 3, 0, 0}));
+  EXPECT_FALSE(redirect_stalled(before, {109, 90, 0, 0, 0}));
+  EXPECT_FALSE(redirect_stalled(before, {200, 91, 0, 0, 0}));
+  EXPECT_FALSE(redirect_stalled(before, before));
+}
+
+TEST(RedirectRouteTest, LocalOrOtherDeviceRefused_DeviceAccepted) {
+  constexpr int kDevice = 2;
+  const Redirect redirect{
+      wireName("example.net"),
+      {redirectTarget("::ffff:192.0.2.53", 53),
+       redirectTarget("2001:db8::53", 5353)}};
+  std::vector<std::pair<int, std::string>> lookups;
+  const auto routeOf = [&lookups](const Route& route) {
+    return [&lookups, route](int family, const std::string& address) {
+      lookups.emplace_back(family, address);
+      return route;
+    };
+  };
+  EXPECT_NO_THROW(check_target_routes(
+      redirect, kDevice, routeOf({kDevice, RTN_UNICAST, true, ""})));
+  EXPECT_EQ(
+      lookups,
+      (std::vector<std::pair<int, std::string>>{
+          {AF_INET, "192.0.2.53"}, {AF_INET6, "2001:db8::53"}}));
+  for (const auto& route : std::vector<Route>{
+           {kDevice, RTN_LOCAL, false, ""},
+           {kDevice + 1, RTN_UNICAST, true, ""},
+           {kDevice, RTN_UNICAST, false, "Failed to look up the route"}}) {
+    SCOPED_TRACE(
+        fmt::format("{} {} {}", route.ifindex, route.type, route.error));
+    EXPECT_THROW(
+        check_target_routes(redirect, kDevice, routeOf(route)),
+        std::runtime_error);
+  }
+  try {
+    check_target_routes(
+        redirect, kDevice, routeOf({kDevice, RTN_BROADCAST, false, ""}));
+    ADD_FAILURE() << "broadcast route accepted";
+  } catch (const std::runtime_error& ex) {
+    EXPECT_STREQ(
+        ex.what(), "Not redirecting to 192.0.2.53:53: its route is broadcast");
   }
 }
