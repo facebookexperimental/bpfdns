@@ -2542,6 +2542,10 @@ class DnsVethTest : public DnsRedirectTest {
     }
   }
 
+  uint64_t stat(RedirectStat key) {
+    return redirectStat(skel_->maps.dns_redirect_stats, key);
+  }
+
   std::string client_;
   std::string peer_;
   std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> links_;
@@ -2549,3 +2553,61 @@ class DnsVethTest : public DnsRedirectTest {
   std::thread responder_;
   std::atomic<bool> stop_ = false;
 };
+
+// The servers are on the peer, so the queries keep their MACs. The target
+// 10.0.0.3:5353 also answers queries to 10.0.0.3:53.
+TEST_F(DnsVethTest, Redirect_Answered) {
+  int redirected = 0;
+  for (const bool offload : {true, false}) {
+    SCOPED_TRACE(offload ? "offload" : "no offload");
+    setTxChecksum(offload);
+    for (const auto* server : {"10.0.0.2", "fd00::2", "10.0.0.3", "fd00::3"}) {
+      SCOPED_TRACE(server);
+      EXPECT_EQ(ask(server, kDnsPort), kTargetAnswer);
+      redirected++;
+    }
+  }
+  EXPECT_EQ(stat(kRedirected), redirected);
+  EXPECT_EQ(stat(kRestored), redirected);
+  EXPECT_TRUE(flowEntries().empty());
+}
+
+// No one has the servers' MAC, so only bpf_redirect_neigh delivers the queries.
+TEST_F(DnsVethTest, Reroute_Answered) {
+  auto config = vethConfig();
+  config.reroute = 1;
+  setRedirect(config);
+  int redirected = 0;
+  for (const auto* server : {"10.0.0.2", "fd00::2"}) {
+    ip("-n " + client_ + " neigh replace " + server +
+       " lladdr 02:00:00:00:00:99 dev veth0 nud permanent");
+    EXPECT_EQ(ask(server, kDnsPort, "www.example.com", 500), std::nullopt);
+  }
+  for (const bool offload : {true, false}) {
+    SCOPED_TRACE(offload ? "offload" : "no offload");
+    setTxChecksum(offload);
+    for (const auto* server : {"10.0.0.2", "fd00::2"}) {
+      SCOPED_TRACE(server);
+      EXPECT_EQ(ask(server, kDnsPort), kTargetAnswer);
+      redirected++;
+    }
+  }
+  EXPECT_EQ(stat(kRedirected), redirected);
+  EXPECT_EQ(stat(kRestored), redirected);
+}
+
+TEST_F(DnsVethTest, PassThrough_DirectAndOtherQueries) {
+  for (const bool offload : {true, false}) {
+    SCOPED_TRACE(offload ? "offload" : "no offload");
+    setTxChecksum(offload);
+    for (const auto& [server, target] :
+         {std::pair{"10.0.0.2", "10.0.0.3"}, std::pair{"fd00::2", "fd00::3"}}) {
+      SCOPED_TRACE(server);
+      EXPECT_EQ(ask(target, kTargetPort), kTargetAnswer);
+      EXPECT_EQ(ask(server, kDnsPort, "www.example.com"), kServerAnswer);
+    }
+  }
+  EXPECT_EQ(stat(kRedirected), 0);
+  EXPECT_EQ(stat(kRestored), 0);
+  EXPECT_TRUE(flowEntries().empty());
+}
