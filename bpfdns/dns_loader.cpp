@@ -135,6 +135,18 @@ DEFINE_string(
     "\"auto\" to the nameservers in /etc/resolv.conf; empty to answer queries "
     "sent to any address");
 
+DEFINE_string(
+    redirect_suffix,
+    "",
+    "Send queries for names under this suffix that bpfdns does not answer to "
+    "--redirect_to instead of their server; TC only");
+
+DEFINE_string(
+    redirect_to,
+    "",
+    "Where --redirect_suffix sends queries: <IPv4>[:port] and/or "
+    "[<IPv6>][:port], comma-separated; the port defaults to 53");
+
 namespace {
 
 using DnsKey = std::array<uint8_t, MAX_SUPPORTED_FQDN_LEN>;
@@ -386,12 +398,10 @@ std::optional<std::string> withoutTrailingDot(std::string name) {
   return name;
 }
 
-// A record's target in lowercase wire format; it may end with a dot.
-std::optional<std::vector<uint8_t>> targetName(const nlohmann::json& target) {
-  if (!target.is_string()) {
-    return std::nullopt;
-  }
-  const auto name = withoutTrailingDot(target.get<std::string>());
+// A name in lowercase wire format; it may end with a dot.
+std::optional<std::vector<uint8_t>> lowercase_wire_name(
+    const std::string& text) {
+  const auto name = withoutTrailingDot(text);
   if (!name) {
     return std::nullopt;
   }
@@ -400,6 +410,23 @@ std::optional<std::vector<uint8_t>> targetName(const nlohmann::json& target) {
     return std::nullopt;
   }
   return wire;
+}
+
+// A record's target in lowercase wire format; it may end with a dot.
+std::optional<std::vector<uint8_t>> targetName(const nlohmann::json& target) {
+  if (!target.is_string()) {
+    return std::nullopt;
+  }
+  return lowercase_wire_name(target.get<std::string>());
+}
+
+bool redirecting() {
+  return !FLAGS_redirect_suffix.empty() || !FLAGS_redirect_to.empty();
+}
+
+// A redirect without names to answer needs a device of its own.
+bool names_file_required() {
+  return !redirecting() || node_mode();
 }
 
 // Keeps the first SRV records that fit in the rrset, and drops the rest.
@@ -514,7 +541,10 @@ std::optional<std::string> set_zone(
 std::optional<std::string>
 load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
   if (FLAGS_json_file_path.empty()) {
-    return "No JSON file path specified. Use --json_file_path flag.\n";
+    return names_file_required()
+        ? std::optional<std::string>(
+              "No JSON file path specified. Use --json_file_path flag.\n")
+        : std::nullopt;
   }
 
   std::ifstream json_file(FLAGS_json_file_path);
@@ -693,6 +723,9 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
 }
 
 std::optional<std::filesystem::file_time_type> json_file_mtime() {
+  if (FLAGS_json_file_path.empty()) {
+    return std::nullopt;
+  }
   std::error_code ec;
   const auto mtime = std::filesystem::last_write_time(FLAGS_json_file_path, ec);
   if (ec) {
@@ -913,6 +946,172 @@ bool add_dns_servers(int servers_fd, const std::set<DnsServerKey>& servers) {
   return true;
 }
 
+// A suffix in lowercase wire format, and a target per family: IPv4, IPv6
+struct Redirect {
+  std::vector<uint8_t> suffix;
+  std::array<dns_redirect_target, 2> targets{};
+};
+
+constexpr std::array<int, 2> kTargetFamilies{AF_INET, AF_INET6};
+
+std::vector<uint8_t> parse_redirect_suffix(const std::string& suffix) {
+  auto wire = lowercase_wire_name(suffix);
+  if (!wire) {
+    throw std::runtime_error(
+        fmt::format("Invalid --redirect_suffix: \"{}\"", suffix));
+  }
+  return std::move(*wire);
+}
+
+// A --redirect_to entry's target and the index of its family in targets
+std::pair<size_t, dns_redirect_target> parse_redirect_target(
+    const std::string& entry) {
+  const auto invalid = [&](const std::string& why) {
+    return std::runtime_error(
+        fmt::format("Invalid --redirect_to entry \"{}\": {}", entry, why));
+  };
+  const bool ipv6 = !entry.empty() && entry.front() == '[';
+  if (!ipv6 && std::count(entry.begin(), entry.end(), ':') > 1) {
+    throw invalid("IPv6 addresses need brackets");
+  }
+  const auto address_end = ipv6 ? entry.find(']') : entry.find(':');
+  if (ipv6 && address_end == std::string::npos) {
+    throw invalid("no closing bracket");
+  }
+  const auto address =
+      ipv6 ? entry.substr(1, address_end - 1) : entry.substr(0, address_end);
+  const auto rest = address_end == std::string::npos
+      ? std::string()
+      : entry.substr(address_end + ipv6);
+  if (!rest.empty() && rest.front() != ':') {
+    throw invalid("expected :<port> after the address");
+  }
+  const auto port = rest.empty() ? std::string("53") : rest.substr(1);
+  if (port.empty() || port.size() > 5 ||
+      port.find_first_not_of("0123456789") != std::string::npos ||
+      std::stoul(port) == 0 || std::stoul(port) > UINT16_MAX) {
+    throw invalid("the port must be 1-65535");
+  }
+  dns_redirect_target target{};
+  target.port = htons(std::stoul(port));
+  target.up = 1;
+  if (ipv6) {
+    in6_addr addr{};
+    if (inet_pton(AF_INET6, address.c_str(), &addr) != 1) {
+      throw invalid("not an IPv6 address");
+    }
+    if (IN6_IS_ADDR_UNSPECIFIED(&addr) || IN6_IS_ADDR_LOOPBACK(&addr) ||
+        IN6_IS_ADDR_MULTICAST(&addr) || IN6_IS_ADDR_LINKLOCAL(&addr) ||
+        IN6_IS_ADDR_V4MAPPED(&addr)) {
+      throw invalid("not a unicast address of another host");
+    }
+    storeAddress(target.addr, addr);
+    return {1, target};
+  }
+  in_addr addr{};
+  if (inet_pton(AF_INET, address.c_str(), &addr) != 1) {
+    throw invalid(
+        "not an IPv4 address or a bracketed IPv6 address with an optional port");
+  }
+  const uint32_t host_order = ntohl(addr.s_addr);
+  if (host_order == 0 || host_order >> 24 == 127 || host_order >> 28 == 0xe) {
+    throw invalid("not a unicast address of another host");
+  }
+  target.addr[10] = target.addr[11] = 0xff;
+  std::copy_n(reinterpret_cast<const uint8_t*>(&addr), 4, target.addr + 12);
+  return {0, target};
+}
+
+std::array<dns_redirect_target, 2> parse_redirect_to(const std::string& list) {
+  std::array<dns_redirect_target, 2> targets{};
+  for (const auto& entry : split_list(list)) {
+    const auto [index, target] = parse_redirect_target(entry);
+    if (targets[index].port != 0) {
+      throw std::runtime_error(
+          fmt::format(
+              "More than one {} target in --redirect_to",
+              index ? "IPv6" : "IPv4"));
+    }
+    targets[index] = target;
+  }
+  return targets;
+}
+
+std::string describe_target(size_t index, const dns_redirect_target& target) {
+  std::array<char, INET6_ADDRSTRLEN> address{};
+  inet_ntop(
+      kTargetFamilies[index],
+      index ? target.addr : target.addr + 12,
+      address.data(),
+      address.size());
+  return index ? fmt::format("[{}]:{}", address.data(), ntohs(target.port))
+               : fmt::format("{}:{}", address.data(), ntohs(target.port));
+}
+
+std::string describe_targets(const Redirect& redirect) {
+  std::string targets;
+  for (size_t i = 0; i < redirect.targets.size(); i++) {
+    if (redirect.targets[i].port != 0) {
+      targets += (targets.empty() ? "" : ", ") +
+          describe_target(i, redirect.targets[i]);
+    }
+  }
+  return targets;
+}
+
+void check_redirect_flags() {
+  if (FLAGS_redirect_suffix.empty() != FLAGS_redirect_to.empty()) {
+    throw std::runtime_error("--redirect_suffix and --redirect_to go together");
+  }
+  if (!redirecting()) {
+    return;
+  }
+  if (FLAGS_attach_point != "tc") {
+    throw std::runtime_error("--redirect_suffix needs --attach_point=tc");
+  }
+  // A reply program on the host device would restore pod replies before the
+  // host's conntrack and policies see them.
+  if (node_mode() && !FLAGS_tc_device_name.empty()) {
+    throw std::runtime_error(
+        "--redirect_suffix does not go with --pin_dir and --tc_device_name");
+  }
+  if (node_mode()) {
+    throw std::runtime_error(
+        "--redirect_suffix does not go with --pin_dir yet");
+  }
+  if (FLAGS_dns_servers.empty()) {
+    std::cerr << "Warning: without --dns_servers, queries sent to any server "
+                 "are redirected\n";
+  }
+}
+
+std::optional<Redirect> parse_redirect() {
+  if (!redirecting()) {
+    return std::nullopt;
+  }
+  return Redirect{
+      parse_redirect_suffix(FLAGS_redirect_suffix),
+      parse_redirect_to(FLAGS_redirect_to)};
+}
+
+bool write_redirect(int redirect_fd, const Redirect& redirect, bool reroute) {
+  dns_redirect_config config{};
+  config.suffix_len = redirect.suffix.size();
+  config.reroute = reroute;
+  std::copy(redirect.suffix.begin(), redirect.suffix.end(), config.suffix);
+  std::copy(redirect.targets.begin(), redirect.targets.end(), config.targets);
+  const uint32_t key = 0;
+  return bpf_map_update_elem(redirect_fd, &key, &config, BPF_ANY) == 0;
+}
+
+// On kernels before 6.16 each CPU's LRU free list may hold up to 128 flows, so
+// 256 per CPU keep those lists under half of the map.
+uint32_t redirect_flows_size(int possible_cpus) {
+  return std::min<uint64_t>(
+      262144,
+      std::max<uint64_t>(MAX_REDIRECT_FLOWS, uint64_t{256} * possible_cpus));
+}
+
 int get_device_index() {
   // Attach the BPF program to the TC hook on interface device egress
   __u32 ifindex = if_nametoindex(FLAGS_tc_device_name.c_str());
@@ -1001,6 +1200,8 @@ std::optional<std::string> pinMaps(
 
 struct AttachedProgram {
   std::shared_ptr<void> skeleton;
+  // Destroyed after the egress link, so that queries in flight get replies
+  std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> reply_link;
   std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> link;
   DnsBpfMaps maps;
   int prog_fd;
@@ -1012,6 +1213,7 @@ std::optional<AttachedProgram> attachProgram(
     int (*load)(Skel*),
     void (*destroy)(Skel*),
     const std::set<DnsServerKey>& dns_servers,
+    const std::optional<Redirect>& redirect,
     Attach attach) {
   const bool attach_device = !node_mode() || !FLAGS_tc_device_name.empty();
   const auto ifindex = attach_device ? get_device_index() : 0;
@@ -1021,12 +1223,22 @@ std::optional<AttachedProgram> attachProgram(
     return std::nullopt;
   }
   // Holds flows only when a redirect is configured.
-  bpf_map__set_max_entries(skel->maps.dns_redirect_flows, 1);
+  uint32_t flows = 1;
+  if (redirect) {
+    const int cpus = libbpf_num_possible_cpus();
+    if (cpus <= 0) {
+      std::cerr << "Failed to get the number of possible CPUs\n";
+      return std::nullopt;
+    }
+    flows = redirect_flows_size(cpus);
+    fmt::print("Redirect flow map: {} entries\n", flows);
+  }
+  bpf_map__set_max_entries(skel->maps.dns_redirect_flows, flows);
   bpf_program* prog = nullptr;
   if constexpr (std::is_same_v<Skel, dns_tc_bpf>) {
     prog = skel->progs.tcx_dns;
     // Restores replies only when a redirect is configured.
-    bpf_program__set_autoload(skel->progs.tcx_dns_reply, false);
+    bpf_program__set_autoload(skel->progs.tcx_dns_reply, redirect.has_value());
   } else {
     prog = skel->progs.dns_xdp;
   }
@@ -1039,7 +1251,9 @@ std::optional<AttachedProgram> attachProgram(
   }
   const auto err = load(skel.get());
   if (err) {
-    std::cerr << "Failed to load skeleton: " << strerror(-err) << "\n";
+    std::cerr << "Failed to load skeleton: " << strerror(-err)
+              << (redirect ? fmt::format(" ({} redirect flows)", flows) : "")
+              << "\n";
     return std::nullopt;
   }
   const DnsBpfMaps maps{
@@ -1067,6 +1281,29 @@ std::optional<AttachedProgram> attachProgram(
               << std::generic_category().message(errno) << "\n";
     return std::nullopt;
   }
+  if (redirect &&
+      !write_redirect(
+          bpf_map__fd(skel->maps.dns_redirect), *redirect, !node_mode())) {
+    std::cerr << "Failed to write dns_redirect: "
+              << std::generic_category().message(errno) << "\n";
+    return std::nullopt;
+  }
+  std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> reply_link{
+      nullptr, bpf_link__destroy};
+  if constexpr (std::is_same_v<Skel, dns_tc_bpf>) {
+    if (redirect && attach_device) {
+      bpf_tcx_opts opts{};
+      opts.sz = sizeof(opts);
+      opts.flags = BPF_F_BEFORE;
+      reply_link.reset(
+          bpf_program__attach_tcx(skel->progs.tcx_dns_reply, ifindex, &opts));
+      if (const auto replyErr = libbpf_get_error(reply_link.get())) {
+        std::cerr << "Failed to attach the reply program: "
+                  << strerror(static_cast<int>(-replyErr)) << "\n";
+        return std::nullopt;
+      }
+    }
+  }
   auto* link = attach_device ? attach(skel.get(), ifindex) : nullptr;
   const auto attachErr = attach_device ? libbpf_get_error(link) : 0;
   if (attachErr) {
@@ -1077,6 +1314,7 @@ std::optional<AttachedProgram> attachProgram(
   }
   return AttachedProgram{
       std::move(skel),
+      std::move(reply_link),
       {link, bpf_link__destroy},
       maps,
       bpf_program__fd(prog),
@@ -1090,29 +1328,34 @@ std::optional<AttachedProgram> attach_to_xdp(
       dns_xdp_bpf__load,
       dns_xdp_bpf__destroy,
       dns_servers,
+      std::nullopt,
       [](auto* skel, int ifindex) {
         return bpf_program__attach_xdp(skel->progs.dns_xdp, ifindex);
       });
 }
 
 std::optional<AttachedProgram> attach_to_tcx(
-    const std::set<DnsServerKey>& dns_servers) {
+    const std::set<DnsServerKey>& dns_servers,
+    const std::optional<Redirect>& redirect) {
   return attachProgram(
       dns_tc_bpf__open,
       dns_tc_bpf__load,
       dns_tc_bpf__destroy,
       dns_servers,
+      redirect,
       [](auto* skel, int ifindex) {
         return bpf_program__attach_tcx(skel->progs.tcx_dns, ifindex, nullptr);
       });
 }
 
-AttachedProgram attach(const std::set<DnsServerKey>& dns_servers) {
+AttachedProgram attach(
+    const std::set<DnsServerKey>& dns_servers,
+    const std::optional<Redirect>& redirect) {
   std::optional<AttachedProgram> result;
   if (FLAGS_attach_point == "xdp") {
     result = attach_to_xdp(dns_servers);
   } else if (FLAGS_attach_point == "tc") {
-    result = attach_to_tcx(dns_servers);
+    result = attach_to_tcx(dns_servers, redirect);
   } else {
     throw std::runtime_error(
         fmt::format(
@@ -1683,6 +1926,7 @@ int main(int argc, char** argv) {
               "--heartbeat_max_age_s above {}",
               loop_period().count()));
     }
+    check_redirect_flags();
     int pin_dir_fd = -1;
     if (node_mode()) {
       if (FLAGS_attach_point != "tc" || FLAGS_pin_maps ||
@@ -1700,8 +1944,15 @@ int main(int argc, char** argv) {
       inet_ntop(AF_INET6, server.data(), address.data(), address.size());
       fmt::print("Answering queries sent to {}\n", address.data());
     }
+    const auto redirect = parse_redirect();
+    if (redirect) {
+      fmt::print(
+          "Redirecting queries for names under {} to {}\n",
+          *withoutTrailingDot(lowercase(FLAGS_redirect_suffix)),
+          describe_targets(*redirect));
+    }
     increaseMemlockLimit();
-    auto program = attach(dns_servers);
+    auto program = attach(dns_servers, redirect);
     fmt::print("Loaded and attached to {}\n", FLAGS_attach_point);
     auto json_mtime = FLAGS_reload_names ? json_file_mtime() : std::nullopt;
     std::optional<std::filesystem::file_time_type> failed_json_mtime;
