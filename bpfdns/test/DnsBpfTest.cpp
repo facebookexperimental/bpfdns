@@ -59,6 +59,8 @@ constexpr size_t kAnswerV4Size = 16;
 constexpr size_t kAnswerV6Size = 28;
 // EDNS OPT record (11) holding one option header (4), without option data
 constexpr size_t kEdnsOptSize = 15;
+// The OPT record of a reply, without options
+constexpr size_t kOptSize = 11;
 constexpr uint64_t kNsPerSec = 1000000000;
 
 uint64_t monotonicNs() {
@@ -493,7 +495,8 @@ class DnsBpfTest : public ::testing::Test {
       uint32_t expectedAnswerCount,
       uint32_t dname_len,
       size_t l3Len = sizeof(struct ipv6hdr),
-      uint16_t expectedRcode = 0) {
+      uint16_t expectedRcode = 0,
+      uint16_t expectedAdditionalCount = 0) {
     const size_t udpOff = sizeof(struct ethhdr) + l3Len;
     const size_t dnsOff = udpOff + sizeof(struct udphdr);
     ASSERT_GE(response.size(), dnsOff + kDnsHeaderSize);
@@ -505,7 +508,7 @@ class DnsBpfTest : public ::testing::Test {
     EXPECT_EQ(readU16(response, dnsOff + 4), 1); // qdcount
     EXPECT_EQ(readU16(response, dnsOff + 6), expectedAnswerCount);
     EXPECT_EQ(readU16(response, dnsOff + 8), 0); // nscount
-    EXPECT_EQ(readU16(response, dnsOff + 10), 0); // arcount
+    EXPECT_EQ(readU16(response, dnsOff + 10), expectedAdditionalCount);
 
     // Verify query section type and class in response
     size_t queryInfoOff = dnsOff + kDnsHeaderSize + dname_len;
@@ -837,7 +840,8 @@ TEST_F(DnsBpfTest, Response_A_NoData) {
 // --- Response shorter than the query ---
 
 TEST_F(DnsBpfTest, Response_A_ShorterThanQuery) {
-  // 100 bytes of EDNS padding make the query 99 bytes longer than the reply.
+  // 100 bytes of EDNS padding make the query 88 bytes longer than the reply,
+  // which ends with an OPT record without options.
   addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
   auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 100);
   auto result = runProgram(pkt);
@@ -848,18 +852,21 @@ TEST_F(DnsBpfTest, Response_A_ShorterThanQuery) {
       result.data_out,
       kDnsQueryTypeA,
       1,
-      static_cast<uint32_t>(dnsName.size()));
+      static_cast<uint32_t>(dnsName.size()),
+      sizeof(struct ipv6hdr),
+      0,
+      1);
   EXPECT_EQ(
       result.data_out.size(),
       kDnsOff + kDnsHeaderSize + dnsName.size() + kDnsQueryInfoSize +
-          kAnswerV4Size);
+          kAnswerV4Size + kOptSize);
 }
 
 TEST_F(DnsBpfTest, Response_A_ShorterThanQueryByResizeLimit) {
-  // 0x1000 bytes of EDNS padding make the query 0xfff bytes longer than the
+  // 0x100b bytes of EDNS padding make the query 0xfff bytes longer than the
   // reply, the most that TC can shrink a packet by.
   addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
-  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 0x1000);
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 0x100b);
   auto result = runXdp(pkt);
   EXPECT_EQ(result.retval, XDP_TX);
   EXPECT_EQ(result.data_out.size(), pkt.size() - 0xfff);
@@ -869,14 +876,17 @@ TEST_F(DnsBpfTest, Response_A_ShorterThanQueryByResizeLimit) {
       result.data_out,
       kDnsQueryTypeA,
       1,
-      static_cast<uint32_t>(dnsName.size()));
+      static_cast<uint32_t>(dnsName.size()),
+      sizeof(struct ipv6hdr),
+      0,
+      1);
 }
 
 TEST_F(DnsBpfTest, PassThrough_QueryFarLongerThanReply) {
   // TC cannot shrink a packet by more than 0xfff bytes, so neither program
   // answers a query that much longer than its reply.
   addDnsRecord("example.com", {htonl(0xC0A80001)}, {});
-  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 0x1001);
+  auto pkt = buildDnsQueryPacket("example.com", kDnsQueryTypeA, 0x100c);
   auto result = runXdp(pkt);
   EXPECT_EQ(result.retval, XDP_PASS);
   EXPECT_EQ(result.data_out, pkt);

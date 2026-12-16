@@ -221,14 +221,15 @@ static __always_inline __u32 get_dns_name_len(void* ctx, __u32 dname_off) {
 static __always_inline void set_dns_head_fields(
     struct dns_query_response_head* dns_head,
     __u32 answers_cnt,
-    __u16 rcode) {
+    __u16 rcode,
+    __u16 additional_cnt) {
   dns_head->h.flags =
       bpf_htons(DNS_RESPONSE_FLAG | DNS_AUTHORITATIVE_FLAG | rcode) |
       (dns_head->h.flags & bpf_htons(DNS_RECURSION_DESIRED_FLAG));
   dns_head->h.qdcount = bpf_htons(1);
   dns_head->h.ancount = bpf_htons(answers_cnt);
   dns_head->h.nscount = 0;
-  dns_head->h.arcount = 0;
+  dns_head->h.arcount = bpf_htons(additional_cnt);
 }
 
 static __always_inline void set_dns_tail_v4_fields(
@@ -360,23 +361,59 @@ __attribute__((noinline)) __u32 build_v6_answers(
 // bytes (XDP_PACKET_HEADROOM), less the struct xdp_frame kept there.
 #define XDP_MAX_REPLY_GROWTH 192
 
-// How many answers of answer_size bytes a reply can hold: the DNS message stays
-// within DNS_MAX_UDP_SIZE, and an XDP reply within the headroom.
+// How many answers of answer_size bytes a reply can hold: its DNS message, with
+// opt_len bytes of OPT record, stays within msg_size, and under XDP within the
+// headroom.
 static __always_inline __u32 answers_that_fit(
     void* ctx,
     __u32 trans_off,
     __u32 dname_len,
-    __u32 answer_size) {
-  const __u32 question_len =
-      sizeof(struct header) + dname_len + sizeof(struct domain_info);
-  __u32 room = DNS_MAX_UDP_SIZE - question_len;
+    __u32 answer_size,
+    __u32 msg_size,
+    __u32 opt_len) {
+  const __u32 fixed_len =
+      sizeof(struct header) + dname_len + sizeof(struct domain_info) + opt_len;
+  __u32 room = msg_size - fixed_len;
 #ifdef __XDP__
   const __u32 query_len = GET_PKT_LEN(ctx) - trans_off - sizeof(struct udphdr);
-  const __u32 growth_room = query_len + XDP_MAX_REPLY_GROWTH - question_len;
+  const __u32 growth_room = query_len + XDP_MAX_REPLY_GROWTH - fixed_len;
   if (growth_room < room)
     room = growth_room;
 #endif
   return room / answer_size;
+}
+
+// The UDP size that an EDNS query advertises, from 512 to DNS_EDNS_UDP_SIZE: 0
+// without an OPT record as its only other record, and -1 for an EDNS version
+// other than 0.
+static __always_inline int read_edns_udp_size(
+    struct bpf_dynptr* dptr,
+    struct dns_query_response_head* dns_head,
+    __u32 opt_off) {
+  struct dns_opt opt;
+  if (dns_head->h.ancount || dns_head->h.nscount ||
+      dns_head->h.arcount != bpf_htons(1) ||
+      bpf_dynptr_read(&opt, sizeof(opt), dptr, opt_off, 0) || opt.name ||
+      opt.type != bpf_htons(DNS_TYPE_OPT))
+    return 0;
+  if (opt.version)
+    return -1;
+  const __u16 size = bpf_ntohs(opt.udp_size);
+  if (size < DNS_MAX_UDP_SIZE)
+    return DNS_MAX_UDP_SIZE;
+  return size < DNS_EDNS_UDP_SIZE ? size : DNS_EDNS_UDP_SIZE;
+}
+
+// Puts an OPT record and the padding byte at off in the tail.
+static __always_inline void put_opt(
+    struct dns_query_response_tail* tail,
+    __u32 off) {
+  if (off > sizeof(*tail) - sizeof(tail->opt_room))
+    return;
+  __u8* opt = (__u8*)tail + off;
+  __builtin_memset(opt, 0, sizeof(tail->opt_room));
+  ((struct dns_opt*)opt)->type = bpf_htons(DNS_TYPE_OPT);
+  ((struct dns_opt*)opt)->udp_size = bpf_htons(DNS_EDNS_UDP_SIZE);
 }
 
 static __always_inline void compute_udp_checksum(
@@ -398,7 +435,23 @@ static __always_inline void compute_udp_checksum(
   CSUM_DIFF_ADD(dns_name, aligned_dname_len);
   // The tail starts right after the name, at an odd offset when dname_len is
   // odd; rotate its sum onto the 16-bit word boundary before adding it.
-  __u32 tail_csum = bpf_csum_diff(NULL, 0, (__be32*)tail_ptr, dns_tail_size, 0);
+  // bpf_csum_diff() sums whole 32-bit words, at most 512 bytes of them; a tail
+  // that ends with an OPT record has a zero byte of padding after it.
+  // The verifier's bound of the rounded length can exceed the tail.
+  __u32 tail_words_len = (dns_tail_size + 3) & ~3U;
+  barrier_var(tail_words_len);
+  if (tail_words_len > sizeof(struct dns_query_response_tail))
+    tail_words_len = sizeof(struct dns_query_response_tail);
+  barrier_var(tail_words_len);
+  const __u32 first_len = tail_words_len < 512 ? tail_words_len : 512;
+  __u32 tail_csum = bpf_csum_diff(NULL, 0, (__be32*)tail_ptr, first_len, 0);
+  if (tail_words_len > 512)
+    tail_csum = bpf_csum_diff(
+        NULL,
+        0,
+        (__be32*)((__u8*)tail_ptr + 512),
+        tail_words_len - 512,
+        tail_csum);
   if (dname_len & 1)
     tail_csum = (tail_csum >> 8) | (tail_csum << 24);
   csum = csum_add(csum, tail_csum);
@@ -561,6 +614,14 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   struct dns_record* record = bpf_map_lookup_elem(&dns_map, key);
   if (!is_standard_query(&dns_head, &query_info))
     return RESULT_SKIP;
+  const int edns_udp_size = read_edns_udp_size(
+      &dptr,
+      &dns_head,
+      trans_off + sizeof(dns_head) + dname_len + sizeof(query_info));
+  if (edns_udp_size < 0)
+    return RESULT_SKIP;
+  const __u32 opt_len = edns_udp_size ? sizeof(struct dns_opt) : 0;
+  const __u32 msg_size = edns_udp_size ? edns_udp_size : DNS_MAX_UDP_SIZE;
 
   __u32 records_cnt = 0;
   __u16 rcode = 0;
@@ -575,7 +636,13 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
     records_cnt = build_v4_answers(
         record,
         tail,
-        answers_that_fit(ctx, trans_off, dname_len, sizeof(struct answer_v4)),
+        answers_that_fit(
+            ctx,
+            trans_off,
+            dname_len,
+            sizeof(struct answer_v4),
+            msg_size,
+            opt_len),
         dns_head.h.trans_id);
     dns_tail_size += records_cnt * sizeof(struct answer_v4);
     stats_key = DNS_QUERY_STATS_V4_KEY;
@@ -583,7 +650,13 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
     records_cnt = build_v6_answers(
         record,
         tail,
-        answers_that_fit(ctx, trans_off, dname_len, sizeof(struct answer_v6)),
+        answers_that_fit(
+            ctx,
+            trans_off,
+            dname_len,
+            sizeof(struct answer_v6),
+            msg_size,
+            opt_len),
         dns_head.h.trans_id);
     dns_tail_size += records_cnt * sizeof(struct answer_v6);
     stats_key = DNS_QUERY_STATS_V6_KEY;
@@ -591,14 +664,17 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
     return RESULT_SKIP;
   }
   // The verifier loses the bound of the tail's size through the answers; the
-  // checksum and the packet write read that many bytes of the tail. The
-  // barriers keep the compiler from dropping the check or using a copy made
-  // before it.
+  // OPT record, the checksum and the packet write rely on it. The barriers
+  // keep the compiler from dropping the check or using a copy made before it.
   barrier_var(dns_tail_size);
-  if (dns_tail_size > sizeof(*tail))
+  if (dns_tail_size > sizeof(*tail) - sizeof(tail->opt_room))
     return RESULT_SKIP;
   barrier_var(dns_tail_size);
-  set_dns_head_fields(&dns_head, records_cnt, rcode);
+  if (opt_len) {
+    put_opt(tail, dns_tail_size);
+    dns_tail_size += opt_len;
+  }
+  set_dns_head_fields(&dns_head, records_cnt, rcode, opt_len ? 1 : 0);
 
   __u32 new_payload_len = sizeof(dns_head) + dname_len + dns_tail_size;
   // bpf_skb_adjust_room() refuses to shrink a packet by more than 0xfff bytes.

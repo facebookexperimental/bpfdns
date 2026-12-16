@@ -67,9 +67,27 @@ struct dns_query_response_tail {
     struct answer_v4 v4[MAX_RECORDS];
     struct answer_v6 v6[MAX_RECORDS];
   } ans;
+  // Room for an OPT record after the last answer, and a zero byte that pads
+  // the checksummed tail to whole 32-bit words
+  __u8 opt_room[12];
 } __attribute__((packed));
 
 // The most that a DNS message over UDP may hold without EDNS
 #define DNS_MAX_UDP_SIZE 512
+
+// An EDNS OPT record (RFC 6891) without options
+#define DNS_TYPE_OPT 41
+struct dns_opt {
+  __u8 name; // the root
+  __u16 type;
+  __u16 udp_size;
+  __u8 extended_rcode;
+  __u8 version;
+  __u16 flags;
+  __u16 rdlen;
+} __attribute__((packed));
+
+// The most that replies hold with EDNS, which avoids IP fragmentation
+#define DNS_EDNS_UDP_SIZE 1232
 
 static const __u32 net_off = sizeof(struct ethhdr);
