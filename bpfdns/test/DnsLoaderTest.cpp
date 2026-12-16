@@ -957,3 +957,104 @@ TEST_F(DnsLoaderTest, Load_StaleRrsets_Removed) {
   ASSERT_FALSE(loadWithRrsets("{}"));
   EXPECT_TRUE(rrsets.empty());
 }
+
+TEST_F(DnsLoaderTest, Load_Cname_ForEveryType) {
+  ASSERT_FALSE(loadWithRrsets(
+      R"({"ext.ns.svc.cluster.local":{"CNAME":"DB.example.com.","ttl":30}})"));
+  const auto name = nameKey("ext.ns.svc.cluster.local");
+  const std::vector<uint8_t> expected{
+      0xc0, 12, 0,   5,   0,   1,   0,   0,   0,   30, 0,   16,  2,   'd',
+      'b',  7,  'e', 'x', 'a', 'm', 'p', 'l', 'e', 3,  'c', 'o', 'm', 0};
+  ASSERT_EQ(rrsets.size(), 1);
+  const auto& rrset = rrsets.at({name, DNS_RRSET_ANY_TYPE});
+  ASSERT_EQ(rrset.count, 1);
+  ASSERT_EQ(rrset.ends[0], expected.size());
+  EXPECT_EQ(std::vector<uint8_t>(rrset.data, rrset.data + 28), expected);
+  // dns_map would answer A and AAAA queries.
+  EXPECT_TRUE(entries.empty());
+}
+
+TEST_F(DnsLoaderTest, Load_Cname_WithListedTargetsAddresses) {
+  ASSERT_FALSE(loadWithRrsets(R"({
+      "ext.ns.svc.cluster.local":{"CNAME":"web.ns.svc.cluster.local","ttl":30},
+      "web.ns.svc.cluster.local":{"A":["10.96.0.10"],"AAAA":["fd00::a"],"ttl":5}})"));
+  const auto name = nameKey("ext.ns.svc.cluster.local");
+  // "web" and a pointer to ns.svc.cluster.local, 4 bytes into the question
+  const std::vector<uint8_t> cname{
+      0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 30, 0, 6, 3, 'w', 'e', 'b', 0xc0, 16};
+  // The target in the CNAME record, after 12 bytes of header, 26 of name, 4
+  // of type and class, and 12 of the CNAME record's fixed fields, owns the
+  // addresses.
+  const std::vector<uint8_t> a{
+      0xc0, 54, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 10, 96, 0, 10};
+  std::vector<uint8_t> aaaa{0xc0, 54, 0, 28, 0, 1, 0, 0, 0, 5, 0, 16};
+  in6_addr address{};
+  ASSERT_EQ(inet_pton(AF_INET6, "fd00::a", &address), 1);
+  aaaa.insert(aaaa.end(), address.s6_addr, address.s6_addr + 16);
+  const auto records = [&](uint16_t type) {
+    const auto& rrset = rrsets.at({name, type});
+    return std::vector<uint8_t>(
+        rrset.data, rrset.data + rrset.ends[rrset.count - 1]);
+  };
+  ASSERT_EQ(rrsets.size(), 3);
+  EXPECT_EQ(records(DNS_RRSET_ANY_TYPE), cname);
+  auto expected = cname;
+  expected.insert(expected.end(), a.begin(), a.end());
+  EXPECT_EQ(records(1), expected);
+  expected = cname;
+  expected.insert(expected.end(), aaaa.begin(), aaaa.end());
+  EXPECT_EQ(records(28), expected);
+}
+
+TEST_F(DnsLoaderTest, Load_CnameOwnerWithTrailingDot_TargetOwnsAddress) {
+  ASSERT_FALSE(loadWithRrsets(R"({
+      "ext.test.":{"CNAME":"a.test","ttl":30},
+      "a.test":{"A":["192.0.2.1"],"ttl":5}})"));
+  // The CNAME's target, "a" and a pointer to test, starts after 12 bytes of
+  // header, 10 of name, 4 of type and class, and 12 of fixed fields.
+  const std::vector<uint8_t> expected{
+      0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 30, 0, 4, 1,   'a', 0xc0, 16,
+      0xc0, 38, 0, 1, 0, 1, 0, 0, 0, 5,  0, 4, 192, 0,   2,    1};
+  const auto& rrset = rrsets.at({nameKey("ext.test"), 1});
+  ASSERT_EQ(rrset.count, 2);
+  EXPECT_EQ(
+      std::vector<uint8_t>(rrset.data, rrset.data + rrset.ends[1]), expected);
+}
+
+TEST_F(DnsLoaderTest, Load_Cname_Invalid) {
+  for (const auto& invalid : std::vector<std::string>{
+           R"({"ext.test":{"CNAME":"a.test","A":["192.0.2.1"]}})",
+           R"({"ext.test":{"CNAME":"a.test","zone":true}})",
+           R"({"ext.test":{"CNAME":["a.test"]}})",
+           R"({"ext.test":{"CNAME":"a..test"}})",
+           R"({"ext.test":{"CNAME":"a.test.."}})",
+           R"({"ext.test":{},"EXT.test":{"CNAME":"a.test"}})"}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_TRUE(loadWithRrsets(invalid));
+    EXPECT_TRUE(rrsets.empty());
+  }
+}
+
+TEST_F(DnsLoaderTest, Load_MoreRrsetsThanCapacity_KeepsCurrentMaps) {
+  rrsets_capacity = 2;
+  ASSERT_FALSE(loadWithRrsets(R"({"zone.test":{"zone":true},
+      "_x._tcp.zone.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"zone.test"}]}})"));
+  const auto zone_len = config.zone_len;
+  // One rrset for the SRV name, and two for the CNAME: for every type, and for
+  // A with the target's address
+  const auto error = loadWithRrsets(R"({
+      "_x._tcp.a.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"a.test"}]},
+      "ext.test":{"CNAME":"a.test"},
+      "a.test":{"A":["192.0.2.1"]}})");
+  ASSERT_TRUE(error);
+  EXPECT_NE(error->find("Too many SRV and CNAME rrsets"), std::string::npos);
+  EXPECT_EQ(entries.size(), 2);
+  EXPECT_TRUE(entries.count(nameKey("zone.test")));
+  ASSERT_EQ(rrsets.size(), 1);
+  EXPECT_TRUE(rrsets.count({nameKey("_x._tcp.zone.test"), 33}));
+  EXPECT_EQ(config.zone_len, zone_len);
+  // Without its target, the CNAME takes one rrset, and the two fit.
+  EXPECT_FALSE(loadWithRrsets(R"({
+      "_x._tcp.a.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"a.test"}]},
+      "ext.test":{"CNAME":"a.test"}})"));
+}
