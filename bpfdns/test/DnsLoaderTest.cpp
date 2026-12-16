@@ -762,8 +762,8 @@ class UpdateLinkTest : public ::testing::Test {
     link_info.tcx.ifindex = 2;
     prog_get_error = link_update_error = 0;
     link_updates.clear();
-    node_.prog_fd = 7;
-    node_.prog_id = 2;
+    node_.prog.fd = 7;
+    node_.prog.id = 2;
     node_.answering = true;
     FLAGS_migrate_pinned_links = true;
     FLAGS_cleanup_pinned_links = true;
@@ -781,7 +781,13 @@ class UpdateLinkTest : public ::testing::Test {
   }
   bool update() {
     return update_link(
-        node_, "pod1", pin_, kLinkFd, std::chrono::steady_clock::now());
+        node_,
+        "pod1",
+        pin_,
+        kLinkFd,
+        node_.prog,
+        true,
+        std::chrono::steady_clock::now());
   }
   gflags::FlagSaver flags_;
   std::string dir_;
@@ -824,6 +830,7 @@ TEST_F(UpdateLinkTest, Reconcile_StalePinRequiresCleanup) {
   FLAGS_netns_dir = dir_ + "/netns";
   std::filesystem::create_directory(FLAGS_netns_dir);
   std::filesystem::create_directory(dir_ + "/links");
+  std::filesystem::create_directory(dir_ + "/reply_links");
   std::filesystem::rename(pin_, dir_ + "/links/pod1");
   pin_ = dir_ + "/links/pod1";
   FLAGS_cleanup_pinned_links = false;
@@ -843,7 +850,7 @@ TEST_F(UpdateLinkTest, DeviceGone_UnpinnedToAttachAgain) {
 }
 
 TEST_F(UpdateLinkTest, CurrentProgram_Kept) {
-  link_info.prog_id = node_.prog_id;
+  link_info.prog_id = node_.prog.id;
   EXPECT_TRUE(update());
   EXPECT_TRUE(pinned());
   EXPECT_TRUE(link_updates.empty());
@@ -855,7 +862,7 @@ TEST_F(UpdateLinkTest, OlderProgram_ReplacedOnlyIfStillLinked) {
   EXPECT_TRUE(pinned());
   ASSERT_EQ(link_updates.size(), 1);
   EXPECT_EQ(link_updates[0].link_fd, kLinkFd);
-  EXPECT_EQ(link_updates[0].prog_fd, node_.prog_fd);
+  EXPECT_EQ(link_updates[0].prog_fd, node_.prog.fd);
   EXPECT_EQ(link_updates[0].flags, BPF_F_REPLACE);
   EXPECT_EQ(link_updates[0].old_prog_id, link_info.prog_id);
 }
@@ -1254,15 +1261,18 @@ class RedirectFlagsCheckTest : public ::testing::Test {
   gflags::FlagSaver flags_;
 };
 
-TEST_F(RedirectFlagsCheckTest, DeviceMode_Accepted) {
+TEST_F(RedirectFlagsCheckTest, DeviceOrNodeMode_Accepted) {
   EXPECT_NO_THROW(check_redirect_flags());
   FLAGS_dns_servers = "";
+  EXPECT_NO_THROW(check_redirect_flags());
+  FLAGS_pin_dir = "/sys/fs/bpf/bpfdns";
+  FLAGS_tc_device_name = "";
   EXPECT_NO_THROW(check_redirect_flags());
   FLAGS_redirect_suffix = FLAGS_redirect_to = "";
   EXPECT_NO_THROW(check_redirect_flags());
 }
 
-TEST_F(RedirectFlagsCheckTest, OneFlagXdpOrNodeMode_Throws) {
+TEST_F(RedirectFlagsCheckTest, OneFlagXdpOrPinDirWithDevice_Throws) {
   FLAGS_redirect_to = "";
   EXPECT_THROW(check_redirect_flags(), std::runtime_error);
   FLAGS_redirect_to = "192.0.2.53";
@@ -1281,8 +1291,6 @@ TEST_F(RedirectFlagsCheckTest, OneFlagXdpOrNodeMode_Throws) {
         ex.what(),
         "--redirect_suffix does not go with --pin_dir and --tc_device_name");
   }
-  FLAGS_tc_device_name = "";
-  EXPECT_THROW(check_redirect_flags(), std::runtime_error);
 }
 
 TEST_F(RedirectFlagsCheckTest, NamesFile_OptionalOnlyWithRedirectInDeviceMode) {

@@ -89,7 +89,8 @@ DEFINE_string(
     pin_dir,
     "",
     "Run as a node agent that attaches to --netns_device in every network "
-    "namespace in --netns_dir and pins the links under <pin_dir>/links, a "
+    "namespace in --netns_dir and pins the links under <pin_dir>/links, and "
+    "with --redirect_suffix the reply links under <pin_dir>/reply_links, in a "
     "bpffs directory that only one loader can use at a time");
 
 DEFINE_string(
@@ -1124,10 +1125,6 @@ void check_redirect_flags() {
     throw std::runtime_error(
         "--redirect_suffix does not go with --pin_dir and --tc_device_name");
   }
-  if (node_mode()) {
-    throw std::runtime_error(
-        "--redirect_suffix does not go with --pin_dir yet");
-  }
   if (FLAGS_dns_servers.empty()) {
     std::cerr << "Warning: without --dns_servers, queries sent to any server "
                  "are redirected\n";
@@ -1405,6 +1402,8 @@ struct AttachedProgram {
   std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> link;
   DnsBpfMaps maps;
   int prog_fd;
+  // -1 when no redirect is configured
+  int reply_prog_fd;
 };
 
 template <typename Skel, typename Attach>
@@ -1503,7 +1502,11 @@ std::optional<AttachedProgram> attachProgram(
   }
   std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> reply_link{
       nullptr, bpf_link__destroy};
+  int reply_prog_fd = -1;
   if constexpr (std::is_same_v<Skel, dns_tc_bpf>) {
+    if (redirect) {
+      reply_prog_fd = bpf_program__fd(skel->progs.tcx_dns_reply);
+    }
     if (redirect && attach_device) {
       bpf_tcx_opts opts{};
       opts.sz = sizeof(opts);
@@ -1531,6 +1534,7 @@ std::optional<AttachedProgram> attachProgram(
       {link, bpf_link__destroy},
       maps,
       bpf_program__fd(prog),
+      reply_prog_fd,
   };
 }
 
@@ -1585,6 +1589,7 @@ AttachedProgram attach(
 // Held until the process exits, so that a second loader cannot change the pins.
 int lock_pin_dir() {
   std::filesystem::create_directories(FLAGS_pin_dir + "/links");
+  std::filesystem::create_directories(FLAGS_pin_dir + "/reply_links");
   const int fd =
       open(FLAGS_pin_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   struct statfs fs{};
@@ -1681,10 +1686,20 @@ class NetnsLog {
   std::map<std::string, Logged> logged_;
 };
 
+// A program that node links are created with and moved to
+struct NodeProgram {
+  int fd = -1;
+  // 0 without --migrate_pinned_links
+  uint32_t id = 0;
+};
+
 struct NodeLinks {
-  int prog_fd = -1;
-  uint32_t prog_id = 0;
+  NodeProgram prog;
+  // fd -1 when no redirect is configured
+  NodeProgram reply;
+  std::set<DnsServerKey> dns_servers;
   NetnsLog log;
+  NetnsLog on_link_log;
   // Links stay on older programs, which may still answer, until this one does.
   bool answering = false;
 };
@@ -1965,10 +1980,42 @@ struct NetnsLink {
   int fd = -1;
   // Empty if the device does not exist (yet)
   std::string error;
+  // The servers on-link on the device, comma-separated
+  std::string on_link;
 };
 
+// The servers that the device reaches without a gateway in the calling thread's
+// network namespace. Node mode keeps the MACs of redirected queries, so those
+// to such a server reach the server instead of the target.
+std::string on_link_servers(
+    const std::set<DnsServerKey>& servers,
+    int ifindex) {
+  std::string on_link;
+  for (const auto& server : servers) {
+    in6_addr addr{};
+    std::copy(server.begin(), server.end(), addr.s6_addr);
+    const int family = IN6_IS_ADDR_V4MAPPED(&addr) ? AF_INET : AF_INET6;
+    std::array<char, INET6_ADDRSTRLEN> address{};
+    inet_ntop(
+        family,
+        family == AF_INET ? server.data() + 12 : server.data(),
+        address.data(),
+        address.size());
+    const auto route = route_to(family, address.data());
+    if (route.error.empty() && route.type == RTN_UNICAST &&
+        route.ifindex == ifindex && !route.gateway) {
+      on_link += (on_link.empty() ? "" : ", ") + std::string(address.data());
+    }
+  }
+  return on_link;
+}
+
 // Leaves the calling thread in the network namespace.
-NetnsLink enter_netns_and_link(const std::string& netns_path, int prog_fd) {
+NetnsLink enter_netns_and_link(
+    const std::string& netns_path,
+    int prog_fd,
+    bpf_attach_type type,
+    const std::set<DnsServerKey>& servers) {
   const auto& device = FLAGS_netns_device;
   NetnsLink link;
   const int netns_fd = open(netns_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -2002,10 +2049,12 @@ NetnsLink enter_netns_and_link(const std::string& netns_path, int prog_fd) {
   bpf_link_create_opts opts{};
   opts.sz = sizeof(opts);
   opts.flags = BPF_F_BEFORE;
-  link.fd = bpf_link_create(prog_fd, ifindex, BPF_TCX_EGRESS, &opts);
+  link.fd = bpf_link_create(prog_fd, ifindex, type, &opts);
   if (link.fd < 0) {
     link.error = with_errno(
         fmt::format("Failed to attach to {} in {}", device, netns_path));
+  } else {
+    link.on_link = on_link_servers(servers, ifindex);
   }
   return link;
 }
@@ -2013,11 +2062,15 @@ NetnsLink enter_netns_and_link(const std::string& netns_path, int prog_fd) {
 // setns changes only the calling thread, and a thread or fd left in the network
 // namespace would keep its device alive, so a thread enters it only to create
 // the link.
-NetnsLink create_netns_link(const std::string& netns_path, int prog_fd) {
+NetnsLink create_netns_link(
+    const std::string& netns_path,
+    int prog_fd,
+    bpf_attach_type type,
+    const std::set<DnsServerKey>& servers) {
   NetnsLink link;
   try {
     std::thread([&] {
-      link = enter_netns_and_link(netns_path, prog_fd);
+      link = enter_netns_and_link(netns_path, prog_fd, type, servers);
     }).join();
   } catch (const std::system_error& ex) {
     link.error = fmt::format(
@@ -2040,22 +2093,46 @@ std::optional<std::string> pin_link(int link_fd, const std::string& pin) {
   return error;
 }
 
-void attach_netns(
+// Reply links check whether the --dns_servers addresses are on-link; returns
+// whether the link was created and pinned.
+bool attach_netns(
     NodeLinks& node,
+    const NodeProgram& prog,
+    bpf_attach_type type,
     const std::string& netns,
     const std::string& pin,
     std::chrono::steady_clock::time_point now) {
   const auto path = FLAGS_netns_dir + "/" + netns;
-  auto link = create_netns_link(path, node.prog_fd);
+  const bool reply = type == BPF_TCX_INGRESS;
+  auto link = create_netns_link(
+      path, prog.fd, type, reply ? node.dns_servers : std::set<DnsServerKey>{});
   if (link.fd >= 0) {
     link.error = pin_link(link.fd, pin).value_or("");
     close(link.fd);
   }
   if (!link.error.empty()) {
     node.log.log(netns, link.error, now);
-  } else if (link.fd >= 0) {
-    fmt::print("Attached to {} in {}\n", FLAGS_netns_device, path);
+    return false;
   }
+  if (link.fd < 0) {
+    return false;
+  }
+  fmt::print(
+      "Attached {}to {} in {}\n",
+      reply ? "the reply program " : "",
+      FLAGS_netns_device,
+      path);
+  if (!link.on_link.empty()) {
+    node.on_link_log.log(
+        netns,
+        fmt::format(
+            "Warning: redirected queries to {} in {} may be lost: on-link on {}",
+            link.on_link,
+            path,
+            FLAGS_netns_device),
+        now);
+  }
+  return true;
 }
 
 bool unpin_link(
@@ -2094,8 +2171,10 @@ bool update_link(
     const std::string& netns,
     const std::string& pin,
     int link_fd,
+    const NodeProgram& prog,
+    bool move,
     std::chrono::steady_clock::time_point now) {
-  const bool migrate = FLAGS_migrate_pinned_links && node.answering;
+  const bool migrate = move && FLAGS_migrate_pinned_links && node.answering;
   if (!migrate && !FLAGS_cleanup_pinned_links) {
     return true;
   }
@@ -2109,12 +2188,12 @@ bool update_link(
     return !FLAGS_cleanup_pinned_links ||
         !unpin_link(node, netns, pin, "its device is gone", now);
   }
-  if (!migrate || info.prog_id == node.prog_id) {
+  if (!migrate || info.prog_id == prog.id) {
     return true;
   }
-  const int err = move_link(link_fd, info.prog_id, node.prog_fd);
+  const int err = move_link(link_fd, info.prog_id, prog.fd);
   if (err == 0) {
-    fmt::print("Moved {} to program {}\n", pin, node.prog_id);
+    fmt::print("Moved {} to program {}\n", pin, prog.id);
   } else if (FLAGS_cleanup_pinned_links && err == ENOLINK) {
     unpin_link(node, netns, pin, "its device is gone", now);
   } else if (FLAGS_cleanup_pinned_links && err == EEXIST) {
@@ -2152,12 +2231,41 @@ std::vector<std::string> stale_link_pins(
   return stale;
 }
 
+// Returns whether the network namespace has a link pinned at pin. Without
+// attach, the link is neither created nor moved, only unpinned if its device is
+// gone.
+bool reconcile_link(
+    NodeLinks& node,
+    const NodeProgram& prog,
+    bpf_attach_type type,
+    const std::string& netns,
+    const std::string& pin,
+    bool attach,
+    std::chrono::steady_clock::time_point now) {
+  const int link_fd = bpf_obj_get(pin.c_str());
+  if (link_fd >= 0) {
+    const bool attached =
+        update_link(node, netns, pin, link_fd, prog, attach, now);
+    close(link_fd);
+    return attached ||
+        (attach && attach_netns(node, prog, type, netns, pin, now));
+  }
+  if (errno == ENOENT) {
+    return attach && attach_netns(node, prog, type, netns, pin, now);
+  }
+  node.log.log(netns, with_errno("Failed to open " + pin), now);
+  return false;
+}
+
 void reconcile_links(NodeLinks& node) {
   const auto now = std::chrono::steady_clock::now();
   const auto links_dir = FLAGS_pin_dir + "/links";
+  const auto reply_dir = FLAGS_pin_dir + "/reply_links";
   // Taking the snapshot first excludes pins created during this pass.
   auto pins = FLAGS_cleanup_pinned_links ? list_dir(links_dir)
                                          : std::set<std::string>{};
+  const auto reply_pins = FLAGS_cleanup_pinned_links ? list_dir(reply_dir)
+                                                     : std::set<std::string>{};
   std::set<std::string> netns_names;
   try {
     netns_names = list_dir(FLAGS_netns_dir);
@@ -2165,33 +2273,50 @@ void reconcile_links(NodeLinks& node) {
     node.log.log("", ex.what(), now);
     return;
   }
+  const bool redirect = node.reply.fd >= 0;
   for (const auto& netns : netns_names) {
-    const auto pin = FLAGS_pin_dir + "/links/" + link_pin_name(netns);
-    const int link_fd = bpf_obj_get(pin.c_str());
-    if (link_fd >= 0) {
-      const bool attached = update_link(node, netns, pin, link_fd, now);
-      close(link_fd);
-      if (!attached) {
-        attach_netns(node, netns, pin, now);
-      }
-    } else if (errno == ENOENT) {
-      attach_netns(node, netns, pin, now);
-    } else {
-      node.log.log(netns, with_errno("Failed to open " + pin), now);
-    }
+    const auto name = link_pin_name(netns);
+    // Queries are redirected only where their replies are restored.
+    const bool replied = !redirect ||
+        reconcile_link(
+            node,
+            node.reply,
+            BPF_TCX_INGRESS,
+            netns,
+            reply_dir + "/" + name,
+            true,
+            now);
+    reconcile_link(
+        node,
+        node.prog,
+        BPF_TCX_EGRESS,
+        netns,
+        links_dir + "/" + name,
+        replied,
+        now);
   }
+  node.on_link_log.keep_only(netns_names);
   if (!FLAGS_cleanup_pinned_links) {
     node.log.keep_only(netns_names);
     return;
   }
-  for (const auto& pin : stale_link_pins(pins, netns_names)) {
-    unpin_link(
-        node,
-        pin,
-        fmt::format("{}/{}", links_dir, pin),
-        "its network namespace is gone",
-        now);
-  }
+  const auto unpin_all = [&](const std::string& dir,
+                             const std::vector<std::string>& stale,
+                             const std::string& reason) {
+    for (const auto& pin : stale) {
+      unpin_link(node, pin, fmt::format("{}/{}", dir, pin), reason, now);
+    }
+  };
+  unpin_all(
+      links_dir,
+      stale_link_pins(pins, netns_names),
+      "its network namespace is gone");
+  unpin_all(
+      reply_dir,
+      stale_link_pins(
+          reply_pins, redirect ? netns_names : std::set<std::string>{}),
+      redirect ? "its network namespace is gone" : "no redirect is configured");
+  pins.insert(reply_pins.begin(), reply_pins.end());
   pins.insert(netns_names.begin(), netns_names.end());
   node.log.keep_only(pins);
 }
@@ -2308,11 +2433,14 @@ int main(int argc, char** argv) {
           *errStr);
       failed_json_mtime = std::exchange(json_mtime, std::nullopt);
     }
-    NodeLinks node{
-        program.prog_fd,
-        node_mode() && FLAGS_migrate_pinned_links ? program_id(program.prog_fd)
-                                                  : 0,
-        {}};
+    NodeLinks node;
+    node.prog.fd = program.prog_fd;
+    node.reply.fd = program.reply_prog_fd;
+    node.dns_servers = dns_servers;
+    if (node_mode() && FLAGS_migrate_pinned_links) {
+      node.prog.id = program_id(program.prog_fd);
+      node.reply.id = node.reply.fd < 0 ? 0 : program_id(node.reply.fd);
+    }
     std::optional<RedirectWatch> watch;
     if (redirect) {
       watch = RedirectWatch{
