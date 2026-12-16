@@ -19,6 +19,10 @@ holds the name.
 - **TCX egress** (`--attach_point=tc`) answers queries leaving the host through
   the device and redirects the reply to the device's ingress, so local clients
   are answered without the query leaving the host.
+- **Conditional forwarding** (`--redirect_suffix`, TCX only) sends the queries
+  for names under a suffix that bpfdns does not answer to another DNS server,
+  and gives its replies the original server's address back; see
+  [Conditional forwarding](#conditional-forwarding).
 
 ## Limitations
 
@@ -35,9 +39,12 @@ holds the name.
   that fit in 512 bytes, or in up to 1232 bytes for a client that sends an EDNS
   record, and under XDP also in the size of the query plus 192 bytes; the
   transaction ID picks the first address, so a name with more addresses gets a
-  rotating subset. No reply sets the TC flag: the client would retry over TCP,
-  which bpfdns does not answer, and the server behind it may not know the name
-  or may not exist.
+  rotating subset. No reply of bpfdns sets the TC flag: the client would retry
+  over TCP, which bpfdns does not answer, and the server behind it may not know
+  the name or may not exist. The target's replies to forwarded queries may set
+  it, and the client then retries over TCP with its own server.
+- Replies to forwarded queries that arrive fragmented, or with IPv4 options or
+  IPv6 extension headers, keep the target's address, so clients drop them.
 - Names match regardless of the case of their ASCII letters, and the reply
   repeats the question as asked.
 
@@ -187,6 +194,9 @@ the file again, it removes the names that are not in it.
 | `--netns_device` | `eth0` | Device to attach to in each of them |
 | `--migrate_pinned_links` | `false` | Move existing links to the current program in node mode |
 | `--cleanup_pinned_links` | `false` | Unpin stale or redundant links in node mode |
+| `--redirect_suffix` | | Forward unanswered queries for names under this suffix to `--redirect_to`; `tc` only |
+| `--redirect_to` | | `<IPv4>[:port]` and/or `[<IPv6>][:port]`, comma-separated; the port defaults to 53 |
+| `--redirect_lease_s` | `0` | With `--pin_dir`, stop forwarding this many seconds, more than 1, after the last renewal; 0 never |
 
 With `--heartbeat_file`, queries are answered only while the names are known to
 be current. Every 5 seconds the loader checks that the heartbeat file was
@@ -406,12 +416,247 @@ To uninstall, delete the objects with the manifest that you applied, or with
 `kubectl delete -k <directory>` for an overlay, and then remove the pins on
 every node, which detaches the programs; until then they stay attached and pass
 all queries through, or, without `--heartbeat_file`, keep answering with the
-last names they loaded:
+last names they loaded; they also keep
+[forwarding](#the-lease-and-uninstalling) unless a lease is set:
 
 ```
 kubectl delete -f https://github.com/facebookexperimental/bpfdns/releases/latest/download/bpfdns.yaml
 rm -rf /sys/fs/bpf/bpfdns  # on each node
 ```
+
+## Conditional forwarding
+
+With `--redirect_suffix` and `--redirect_to`, bpfdns sends the queries for
+names under a suffix that it does not answer to another DNS server, the target,
+instead of the server they were sent to. Clients keep their configuration, and
+their server no longer sees those queries:
+
+```
+sudo ./build/dns_loader --tc_device_name=eth0 --dns_servers=auto \
+  --redirect_suffix=example.net \
+  --redirect_to='192.0.2.53:5353,[2001:db8::53]:5353'
+```
+
+- The suffix matches itself and the names under it, on label boundaries and
+  regardless of the case of ASCII letters: `www.Example.NET` is forwarded,
+  `xexample.net` is not. Only queries that bpfdns could answer are forwarded:
+  UDP, class `IN`, opcode `QUERY` and one question, sent to one of the
+  `--dns_servers` if set.
+- Answers keep priority: a listed name's `A` and `AAAA` records, `SRV` and
+  `CNAME` records, and a zone's NXDOMAIN and empty answers. Other types of
+  listed names outside a zone, `pass` names, `SRV` and `CNAME` records of which
+  none fits in the reply and queries with an unknown EDNS version are forwarded,
+  and so are all names under the suffix while answers are off with a stale
+  `--heartbeat_file`. The loader warns at each load when the zone contains the
+  suffix.
+- `--redirect_to` takes one IPv4 and one IPv6 address at most, as IP literals
+  with IPv6 in brackets, each with an optional port, 53 by default. Queries of a
+  family without a target pass through. Queries from the target's address, and
+  queries already sent to the target, are not forwarded.
+- The query's destination address and port are rewritten in place, and its
+  client address, port and DNS ID are recorded with its server. At TCX ingress,
+  ahead of other programs, `tcx_dns_reply` gives the target's replies to such a
+  query the server's address and port 53 back, if they arrive within 10 seconds,
+  before conntrack and the socket lookup see them.
+- The loader logs `Redirecting queries for names under example.net to
+  192.0.2.53:5353, [2001:db8::53]:5353` and the size of the flow map, 256
+  entries per possible CPU, at least 65536 and at most 262144.
+
+In device mode, as above, `--json_file_path` may be empty, and the loader sends
+forwarded queries along the route to the target with `bpf_redirect_neigh`. Its
+links and maps go away when it exits.
+
+In node mode, `--tc_device_name` must be empty, and in each network namespace
+the loader pins a link of `tcx_dns_reply` under `<pin_dir>/reply_links` before
+it creates the egress link, which it creates only once the reply link exists.
+Forwarded queries keep their MACs. The settings, flows and counters are pinned
+as `redirect_v1`, `redirect_flows_v1` and `redirect_stats_v1` in `<pin_dir>`,
+and every loader reuses them if they match its own maps, so a new loader's
+settings apply at once to the programs still on pods' links, and replies are
+restored whichever program handles them; otherwise it turns the old ones off and
+pins new ones. Reply links move together with egress links, and a pod whose
+egress link is on a program of a release without forwarding starts forwarding
+once `--migrate_pinned_links` moves it to the new program. On Kubernetes, add
+the flags to the loader, the second container:
+
+```yaml
+patches:
+  - target:
+      kind: DaemonSet
+      name: bpfdns
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/1/command/-
+        value: --redirect_suffix=example.net
+      - op: add
+        path: /spec/template/spec/containers/1/command/-
+        value: --redirect_to=192.0.2.53:5353,[2001:db8::53]:5353
+```
+
+### Prerequisites
+
+TCP queries, including the retry after a reply with the TC flag, go to the
+client's server. Check each of these before forwarding:
+
+- When answers can exceed 512 bytes, for musl or for glibc without `options
+  edns0`, or clients use TCP (`options use-vc`), the cluster DNS must forward
+  the suffix to the same target. Without CoreDNS, those lookups fail. Check
+  that `kubectl -n kube-system get configmap coredns -o yaml` has a server
+  block for `example.net:53` with `forward . 192.0.2.53:5353`, and that `dig
+  +tcp www.example.net` in a pod gets the target's answer.
+- NetworkPolicies must allow the pods' egress to the target's address and port.
+  Check with `dig @192.0.2.53 -p 5353 www.example.net` in a pod: bpfdns leaves
+  queries sent to the target alone.
+- Cilium's DNS proxy, which `toFQDNs` and L7 DNS rules rely on, sees forwarded
+  queries only if the target's port is 53 and a rule selects its address. Check
+  that `cilium-dbg fqdn cache list` in the Cilium agent lists names under the
+  suffix after a pod looks them up.
+- Node firewalls must allow the target's address and port. The `dig @192.0.2.53`
+  check above crosses them too; run it on a node for device mode.
+- A ClusterIP target needs a node that translates Service addresses per packet:
+  kube-proxy, or Cilium with `socketLB.hostNamespaceOnly=true`, which `kubectl
+  -n kube-system get configmap cilium-config -o yaml | grep
+  bpf-lb-sock-hostns-only` shows. In device mode it cannot work, since NAT of
+  local traffic happens before TCX egress. Prefer a pod, node or VIP address.
+- The target must cap UDP replies at 1232 bytes, as BIND, Unbound, Knot and
+  PowerDNS do by default, since fragmented replies are not restored. Check that
+  `dig @192.0.2.53 -p 5353 +bufsize=4096` of a large answer shows `MSG SIZE
+  rcvd` of at most 1232, or the `tc` flag.
+
+Then check that `getent hosts www.example.net` in a pod resolves, and that the
+loader's `Redirected queries` and `Restored replies` grow together.
+
+With the usual `ndots:5`, a pod's lookup of `www.example.net` first tries the
+name under each search domain, such as
+`www.example.net.default.svc.cluster.local`. Those names are not under the
+suffix, so they go to the cluster DNS, or get NXDOMAIN from bpfdns in
+`svc.<cluster domain>` with the watcher's `--zone`. To skip them, look up names
+with a trailing dot, or set a lower `ndots` in the pod's `dnsConfig`.
+
+### The lease and uninstalling
+
+In node mode, pinned programs keep forwarding when the loader stops, also after
+bpfdns is deleted, until the pins are removed or a lease runs out; forwarding
+does not depend on the heartbeat. With `--redirect_lease_s=N`, N above 1, the
+loader renews a lease every second, and the programs stop forwarding N seconds
+after the last renewal, so queries go to their own servers again; that is
+correct only if those resolve the suffix. Replies to queries forwarded before
+are still restored.
+
+To stop forwarding, remove `--redirect_suffix` and `--redirect_to`, without which
+the loader ignores `--redirect_lease_s`: the next loader logs `Stopped
+redirecting in the programs that use <pin_dir>/redirect_v1`, which takes effect
+in every program at once, and with `--cleanup_pinned_links` unpins the reply
+links. With the lease at 0, do this before uninstalling, or remove the pins on
+every node as shown under [Without CoreDNS](#without-coredns). The forwarding
+maps, among them the flow map, stay pinned until their pins are removed.
+
+### Host mode
+
+On a host, run the loader in device mode on the device that leads to the
+target:
+
+- Forwarded queries leave through the device. The loader refuses to start if a
+  target's route is not unicast or leaves through another device, for example
+  `Not redirecting to 192.0.2.53:5353: its route leaves through eth1, not
+  eth0`, and every minute warns when that changes.
+- Queries to a local stub resolver, such as systemd-resolved on 127.0.0.53, go
+  over `lo` and never reach the device. List its upstream servers, which
+  `resolvectl dns` shows, in `--dns_servers` instead of `auto`.
+- NAT of local traffic happens before TCX egress and is undone after TCX
+  ingress, so `--dns_servers` must hold a server's address after DNAT. Other tcx
+  programs that rewrite DNS traffic must run before bpfdns on egress and after
+  its reply program on ingress, as programs attached before the loader starts
+  do; those before it on egress see a forwarded query twice, as
+  `bpf_redirect_neigh` sends it through egress again.
+
+On Kubernetes, node mode covers only the pods in `/run/netns`. For node daemons
+and `hostNetwork` pods that use the node's nameservers, add a loader in device
+mode on the node's uplink, here `eth0`, with those nameservers rather than
+`auto`, as the bpfdns pod's `/etc/resolv.conf` lists the cluster DNS. Pods'
+forwarded queries pass it, and its `Unmatched replies` include their replies.
+Queries to the cluster DNS are translated to a CoreDNS pod's address before
+they reach the uplink, so only the forward stanza covers them. Add this to the
+patch:
+
+```yaml
+      - op: add
+        path: /spec/template/spec/containers/-
+        value:
+          name: host-loader
+          image: bpfdns
+          command:
+            - dns_loader
+            - --tc_device_name=eth0
+            - --dns_servers=<the node's nameservers>
+            - --redirect_suffix=example.net
+            - --redirect_to=192.0.2.53:5353,[2001:db8::53]:5353
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            privileged: true
+```
+
+### Bridge CNIs
+
+Node mode keeps the MACs of forwarded queries, which on CNIs that route each
+pod through its own veth or netkit pair lead to the host. On bridge CNIs, such
+as flannel, the bridge plugin and kubenet, a query sent to a server on the
+pod's subnet, such as a CoreDNS pod on the same node, still goes to that
+server's MAC and is lost. ClusterIPs and NodeLocal DNSCache's address go
+through the gateway. The loader warns once per network namespace: `Warning:
+redirected queries to <servers> in <netns> may be lost: on-link on eth0`.
+
+### Security
+
+- Replies from the target carry the server's address, so clients cannot tell
+  who answered. Without `--dns_servers`, queries sent to any server are
+  forwarded, and the loader warns: `dig @1.1.1.1 www.example.net` gets the
+  target's answer as if from 1.1.1.1.
+- Trust moves from the path to the server to the path to the target: whoever
+  controls the target or the network to it controls the answers under the
+  suffix. A spoofed reply must still come from the target's address and port
+  and match a pending query's client address, port and DNS ID.
+- Only root sets the flags; the names file that the unprivileged watcher writes
+  cannot forward. Whoever can write the pinned maps can forward any name to any
+  server: pins are readable and writable by root only, and the pin directory
+  must be writable by root only.
+
+### Statistics
+
+With forwarding, the loader's statistics end with these counters, which in node
+mode cover every pod and carry over to the next loader that reuses the maps:
+
+```
+Redirected queries:    120
+Restored replies:      118
+Unmatched replies:     2
+Truncated replies:     1
+Fragmented replies:    0
+```
+
+- Redirected queries: queries sent to the target.
+- Restored replies: replies given their server's address back.
+- Unmatched replies: replies from the target's address and port without a
+  pending query, such as replies to queries sent to the target, duplicates, and
+  replies after 10 seconds or after the full flow map dropped their query.
+- Truncated replies: restored replies with the TC flag, after which the client
+  retries over TCP with its server.
+- Fragmented replies: replies from the target left unchanged because they are
+  fragmented or carry IPv4 options or IPv6 extension headers.
+
+A target that does not answer makes lookups under the suffix time out, as a dead
+server would. Every minute, the loader warns when at least 10 queries were
+forwarded but no reply was restored: `Warning: 12 queries were redirected in the
+last 60s, but no reply was restored`. To alert, match that warning in the
+loader's log, and compare the counters of two statistics a few minutes apart on
+each node: alert when `Restored replies` grew by much less than `Redirected
+queries`, for example under 90%, or when `Fragmented replies` grew, and watch
+`Truncated replies` for clients that need the forward stanza.
 
 ## Tests
 
