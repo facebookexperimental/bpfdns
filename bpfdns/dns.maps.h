@@ -22,7 +22,7 @@ struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __type(key, __u32);
   __type(value, __u64);
-  __uint(max_entries, 2);
+  __uint(max_entries, 3);
 } dns_stats SEC(".maps");
 
 struct {
@@ -50,10 +50,7 @@ struct {
   __uint(max_entries, 2);
 } dns_name_buf SEC(".maps");
 
-static __always_inline void update_stats(__u32 is_v4_query) {
-  __u32 stats_key =
-      is_v4_query ? DNS_QUERY_STATS_V4_KEY : DNS_QUERY_STATS_V6_KEY;
-
+static __always_inline void update_stats(__u32 stats_key) {
   __u64* stats_value = bpf_map_lookup_elem(&dns_stats, &stats_key);
   if (stats_value) {
     __sync_fetch_and_add(stats_value, 1);

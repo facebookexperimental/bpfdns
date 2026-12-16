@@ -260,7 +260,27 @@ std::optional<std::string> removeStaleEntries(
   return std::nullopt;
 }
 
-std::optional<std::string> load_map_from_json(int map_fd) {
+// The zone of dns_config, as a name in lowercase wire format or empty for none.
+std::optional<std::string> set_zone(
+    int config_fd,
+    const std::vector<uint8_t>& zone) {
+  const uint32_t key = 0;
+  dns_config config{};
+  if (bpf_map_lookup_elem(config_fd, &key, &config) != 0) {
+    return "Failed to read dns_config: " +
+        std::generic_category().message(errno);
+  }
+  config.zone_len = zone.size();
+  std::fill(std::begin(config.zone), std::end(config.zone), 0);
+  std::copy(zone.begin(), zone.end(), config.zone);
+  if (bpf_map_update_elem(config_fd, &key, &config, BPF_ANY) != 0) {
+    return "Failed to write dns_config: " +
+        std::generic_category().message(errno);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
   if (FLAGS_json_file_path.empty()) {
     return "No JSON file path specified. Use --json_file_path flag.\n";
   }
@@ -280,6 +300,7 @@ std::optional<std::string> load_map_from_json(int map_fd) {
     return "Top-level JSON must be an object\n";
   }
   std::map<DnsKey, DnsEntry> desired_entries;
+  std::vector<uint8_t> zone;
   for (const auto& item : parsed_json.items()) {
     const std::string& hostname = item.key();
     const nlohmann::json& records_obj = item.value();
@@ -288,13 +309,18 @@ std::optional<std::string> load_map_from_json(int map_fd) {
     }
     for (const auto& field : records_obj.items()) {
       const std::string& key = field.key();
-      if (key != "A" && key != "AAAA" && key != "ttl") {
+      if (key != "A" && key != "AAAA" && key != "ttl" && key != "zone") {
         return fmt::format(
-            "Unknown key \"{}\" for hostname {} (expected A, AAAA or ttl)\n",
+            "Unknown key \"{}\" for hostname {} (expected A, AAAA, ttl or zone)\n",
             key,
             hostname);
       }
     }
+    if (records_obj.contains("zone") && !records_obj["zone"].is_boolean()) {
+      return "Invalid zone for hostname " + hostname + ": " +
+          describeValue(records_obj["zone"]);
+    }
+    const bool is_zone = records_obj.value("zone", false);
     struct dns_record dns_records = {};
     dns_records.ttl = FLAGS_ttl;
     if (records_obj.contains("ttl")) {
@@ -347,6 +373,12 @@ std::optional<std::string> load_map_from_json(int map_fd) {
              .second) {
       return fmt::format("Duplicate DNS name: {}\n", hostname);
     }
+    if (is_zone) {
+      if (!zone.empty()) {
+        return fmt::format("More than one zone: {}\n", hostname);
+      }
+      zone = *packet;
+    }
   }
   if (FLAGS_reload_names) {
     bpf_map_info info{};
@@ -372,7 +404,11 @@ std::optional<std::string> load_map_from_json(int map_fd) {
           std::generic_category().message(errno);
     }
   }
-  return removeStaleEntries(map_fd, desired_entries);
+  if (const auto error = removeStaleEntries(map_fd, desired_entries)) {
+    return error;
+  }
+  // After the names, so that none of them gets NXDOMAIN while it loads
+  return set_zone(config_fd, zone);
 }
 
 std::optional<std::filesystem::file_time_type> json_file_mtime() {
@@ -394,8 +430,23 @@ void print_load_error(const std::string& context, const std::string& error) {
             << (!error.empty() && error.back() == '\n' ? "" : "\n");
 }
 
+// Until a names file loads, names in the zone that dns_map lacks pass through
+// rather than get NXDOMAIN.
+void clear_zone(int config_fd) {
+  const uint32_t key = 0;
+  dns_config config{};
+  if (bpf_map_lookup_elem(config_fd, &key, &config) == 0 &&
+      config.zone_len == 0) {
+    return;
+  }
+  const auto error = set_zone(config_fd, {});
+  std::cerr << error.value_or("Cleared the zone until a names file loads")
+            << "\n";
+}
+
 void reload_map_if_changed(
     int map_fd,
+    int config_fd,
     std::optional<std::filesystem::file_time_type>& json_mtime,
     std::optional<std::filesystem::file_time_type>& failed_json_mtime) {
   if (!FLAGS_reload_names) {
@@ -409,13 +460,14 @@ void reload_map_if_changed(
     return;
   }
   fmt::print("Reloading {}\n", FLAGS_json_file_path);
-  if (const auto error = load_map_from_json(map_fd)) {
+  if (const auto error = load_map_from_json(map_fd, config_fd)) {
     json_mtime.reset();
     failed_json_mtime = mtime;
     print_load_error(
         node_mode() ? "Failed to reload; waiting for it to change: "
                     : "Failed to reload; will retry: ",
         *error);
+    clear_zone(config_fd);
     return;
   }
   json_mtime = mtime;
@@ -598,6 +650,7 @@ void print_stats(int map_stats_fd) {
   }
   std::vector<uint64_t> v4_hits(nr_cpus);
   std::vector<uint64_t> v6_hits(nr_cpus);
+  std::vector<uint64_t> nxdomain_replies(nr_cpus);
 
   if (bpf_map_lookup_elem(map_stats_fd, &key, v4_hits.data()) != 0) {
     std::cout << "Failed to lookup stats map" << std::endl;
@@ -610,6 +663,12 @@ void print_stats(int map_stats_fd) {
     return;
   }
 
+  key = 2;
+  if (bpf_map_lookup_elem(map_stats_fd, &key, nxdomain_replies.data()) != 0) {
+    std::cout << "Failed to lookup stats map" << std::endl;
+    return;
+  }
+
   uint64_t total_v4_hits = 0;
   for (int i = 0; i < nr_cpus; i++) {
     total_v4_hits += v4_hits[i];
@@ -618,12 +677,17 @@ void print_stats(int map_stats_fd) {
   for (int i = 0; i < nr_cpus; i++) {
     total_v6_hits += v6_hits[i];
   }
+  uint64_t total_nxdomain_replies = 0;
+  for (int i = 0; i < nr_cpus; i++) {
+    total_nxdomain_replies += nxdomain_replies[i];
+  }
 
   fmt::print("\n{:=^60}\n", "");
   fmt::print("DNS Statistics\n");
   fmt::print("{:=^60}\n", "");
   fmt::print("V4 hosts resolved:     {}\n", total_v4_hits);
   fmt::print("V6 hosts resolved:     {}\n", total_v6_hits);
+  fmt::print("NXDOMAIN replies:      {}\n", total_nxdomain_replies);
 }
 
 std::optional<std::string> pinMaps(
@@ -1160,7 +1224,8 @@ void increaseMemlockLimit() {
     }
     // NOLINTNEXTLINE(facebook-hte-BadCall-sleep_for)
     std::this_thread::sleep_for(loop_period());
-    reload_map_if_changed(maps.map_fd, json_mtime, failed_json_mtime);
+    reload_map_if_changed(
+        maps.map_fd, maps.config_fd, json_mtime, failed_json_mtime);
   }
 }
 
@@ -1203,7 +1268,8 @@ int main(int argc, char** argv) {
     fmt::print("Loaded and attached to {}\n", FLAGS_attach_point);
     auto json_mtime = FLAGS_reload_names ? json_file_mtime() : std::nullopt;
     std::optional<std::filesystem::file_time_type> failed_json_mtime;
-    if (const auto errStr = load_map_from_json(program.maps.map_fd)) {
+    if (const auto errStr =
+            load_map_from_json(program.maps.map_fd, program.maps.config_fd)) {
       if (!node_mode()) {
         throw std::runtime_error(
             fmt::format("Failed to update maps: {}", *errStr));

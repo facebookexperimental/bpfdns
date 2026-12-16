@@ -151,18 +151,53 @@ server_filtered_out(struct iphdr* iph, struct ipv6hdr* ip6h, __u32 l3_len) {
   return !bpf_map_lookup_elem(&dns_servers, &server);
 }
 
-static __always_inline __u16 get_dns_query_type(
+// A query of class IN with one question and opcode QUERY
+static __always_inline bool is_standard_query(
     struct dns_query_response_head* dns_head,
     struct domain_info* domain_info) {
-  if (dns_head->h.qdcount != bpf_htons(1))
+  return dns_head->h.qdcount == bpf_htons(1) &&
+      !(dns_head->h.flags & bpf_htons(DNS_RESPONSE_FLAG | DNS_OPCODE_MASK)) &&
+      domain_info->class == bpf_htons(DNS_CLASS_IN);
+}
+
+// A name of at most 255 bytes in wire format has fewer labels.
+#define MAX_LABELS 128
+
+struct dns_name {
+  __u8 bytes[MAX_SUPPORTED_FQDN_LEN];
+};
+
+// Whether a lowercase query name ends with the zone of dns_config at a label
+// boundary. Names whose first label starts with an underscore, such as those of
+// SRV records, are left to the next server. Its loops would multiply the states
+// that the verifier walks if it were inlined, so it is a global function, which
+// the verifier checks once.
+__attribute__((noinline)) int dns_in_zone(
+    const struct dns_name* name,
+    __u32 name_len) {
+  __u32 zero = 0;
+  struct dns_config* config = bpf_map_lookup_elem(&dns_config, &zero);
+  if (!name || !config)
     return 0;
-  if (dns_head->h.flags & bpf_htons(DNS_RESPONSE_FLAG | DNS_OPCODE_MASK) ||
-      domain_info->class != bpf_htons(DNS_CLASS_IN))
+  const __u32 zone_len = config->zone_len;
+  if (!zone_len || zone_len > name_len || name->bytes[1] == '_')
     return 0;
-  __u16 type = bpf_ntohs(domain_info->type);
-  if (type != DNS_QUERY_TYPE_A && type != DNS_QUERY_TYPE_AAAA)
+  const __u32 zone_off = name_len - zone_len;
+  __u32 off = 0;
+  for (int i = 0; i < MAX_LABELS && off < zone_off; i++)
+    off += name->bytes[off & (MAX_SUPPORTED_FQDN_LEN - 1)] + 1;
+  if (off != zone_off)
     return 0;
-  return type;
+  for (__u32 i = 0; i < MAX_SUPPORTED_FQDN_LEN && i < zone_len; i++) {
+    if (name->bytes[(zone_off + i) & (MAX_SUPPORTED_FQDN_LEN - 1)] !=
+        config->zone[i])
+      return 0;
+  }
+  return 1;
+}
+
+static __always_inline bool in_zone(const __u8* name, __u32 name_len) {
+  return dns_in_zone((const struct dns_name*)name, name_len);
 }
 
 static __always_inline __u32 get_dns_name_len(void* ctx, __u32 dname_off) {
@@ -185,8 +220,10 @@ static __always_inline __u32 get_dns_name_len(void* ctx, __u32 dname_off) {
 
 static __always_inline void set_dns_head_fields(
     struct dns_query_response_head* dns_head,
-    __u32 answers_cnt) {
-  dns_head->h.flags = bpf_htons(DNS_RESPONSE_FLAG | DNS_AUTHORITATIVE_FLAG) |
+    __u32 answers_cnt,
+    __u16 rcode) {
+  dns_head->h.flags =
+      bpf_htons(DNS_RESPONSE_FLAG | DNS_AUTHORITATIVE_FLAG | rcode) |
       (dns_head->h.flags & bpf_htons(DNS_RECURSION_DESIRED_FLAG));
   dns_head->h.qdcount = bpf_htons(1);
   dns_head->h.ancount = bpf_htons(answers_cnt);
@@ -485,15 +522,21 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   for (int i = 0; i < MAX_SUPPORTED_FQDN_LEN / 8; i++)
     key[i] = fold_case(name_buf[i]);
   struct dns_record* record = bpf_map_lookup_elem(&dns_map, key);
-  if (!record)
+  if (!is_standard_query(&dns_head, &query_info))
     return RESULT_SKIP;
 
-  __u16 qtype = get_dns_query_type(&dns_head, &query_info);
-  if (!qtype)
-    return RESULT_SKIP;
-
-  __u32 records_cnt;
-  if (qtype == DNS_QUERY_TYPE_A) {
+  __u32 records_cnt = 0;
+  __u16 rcode = 0;
+  const __u16 qtype = bpf_ntohs(query_info.type);
+  if (!record) {
+    if (!in_zone((const __u8*)key, dname_len))
+      return RESULT_SKIP;
+    // The tail of an A reply without answers holds just the question.
+    rcode = DNS_RCODE_NXDOMAIN;
+    dns_tail.info = query_info;
+    dns_tail_size = sizeof(dns_tail.info);
+    is_v4_query = true;
+  } else if (qtype == DNS_QUERY_TYPE_A) {
     dns_tail.info = query_info;
     if (!build_v4_response(record, &dns_tail, &records_cnt, &dns_tail_size))
       return RESULT_SKIP;
@@ -505,7 +548,7 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   } else {
     return RESULT_SKIP;
   }
-  set_dns_head_fields(&dns_head, records_cnt);
+  set_dns_head_fields(&dns_head, records_cnt, rcode);
 
   __u32 new_payload_len = sizeof(dns_head) + dname_len + dns_tail_size;
   // bpf_skb_adjust_room() refuses to shrink a packet by more than 0xfff bytes.
@@ -543,7 +586,10 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
       ctx, &dns_head, dns_name, dname_len, tail_ptr, dns_tail_size, trans_off);
 
   if (result == RESULT_REPLY)
-    update_stats(is_v4_query);
+    update_stats(
+        rcode             ? DNS_QUERY_STATS_NXDOMAIN_KEY
+            : is_v4_query ? DNS_QUERY_STATS_V4_KEY
+                          : DNS_QUERY_STATS_V6_KEY);
 
   return result;
 }

@@ -14,12 +14,14 @@
 #define DNS_QUERY_TYPE_A 1
 #define DNS_QUERY_TYPE_AAAA 28
 #define DNS_CLASS_IN 1
+#define DNS_RCODE_NXDOMAIN 3
 
 // IPv4 More Fragments flag and fragment offset
 #define IPV4_FRAG_MASK 0x3fff
 
 #define DNS_QUERY_STATS_V4_KEY 0
 #define DNS_QUERY_STATS_V6_KEY 1
+#define DNS_QUERY_STATS_NXDOMAIN_KEY 2
 
 struct header {
   __u16 trans_id;

@@ -169,7 +169,7 @@ class DnsLoaderTest : public ::testing::Test {
   }
   std::optional<std::string> load(const std::string& json) {
     std::ofstream(FLAGS_json_file_path) << json;
-    return load_map_from_json(42);
+    return load_map_from_json(42, kConfigFd);
   }
   std::string old_path_;
 };
@@ -364,15 +364,15 @@ TEST_F(DnsLoaderTest, NodeModeReload_FailedFile_WaitsForChange) {
   std::optional<std::filesystem::file_time_type> json_mtime;
   std::optional<std::filesystem::file_time_type> failed_json_mtime;
   std::ofstream(FLAGS_json_file_path) << "not json";
-  reload_map_if_changed(42, json_mtime, failed_json_mtime);
+  reload_map_if_changed(42, kConfigFd, json_mtime, failed_json_mtime);
   ASSERT_TRUE(failed_json_mtime);
   std::ofstream(FLAGS_json_file_path) << R"({"new.test":{}})";
   std::filesystem::last_write_time(FLAGS_json_file_path, *failed_json_mtime);
-  reload_map_if_changed(42, json_mtime, failed_json_mtime);
+  reload_map_if_changed(42, kConfigFd, json_mtime, failed_json_mtime);
   EXPECT_TRUE(entries.empty());
   std::filesystem::last_write_time(
       FLAGS_json_file_path, *failed_json_mtime + 1s);
-  reload_map_if_changed(42, json_mtime, failed_json_mtime);
+  reload_map_if_changed(42, kConfigFd, json_mtime, failed_json_mtime);
   EXPECT_EQ(entries.size(), 1);
   EXPECT_TRUE(json_mtime);
 }
@@ -384,10 +384,10 @@ TEST_F(DnsLoaderTest, NodeModeReload_MissingFile_LoadedOnceItAppears) {
   std::optional<std::filesystem::file_time_type> json_mtime;
   std::optional<std::filesystem::file_time_type> failed_json_mtime;
   unlink(FLAGS_json_file_path.c_str());
-  reload_map_if_changed(42, json_mtime, failed_json_mtime);
+  reload_map_if_changed(42, kConfigFd, json_mtime, failed_json_mtime);
   EXPECT_FALSE(json_mtime);
   std::ofstream(FLAGS_json_file_path) << R"({"new.test":{}})";
-  reload_map_if_changed(42, json_mtime, failed_json_mtime);
+  reload_map_if_changed(42, kConfigFd, json_mtime, failed_json_mtime);
   EXPECT_TRUE(json_mtime);
   EXPECT_EQ(entries.size(), 1);
 }

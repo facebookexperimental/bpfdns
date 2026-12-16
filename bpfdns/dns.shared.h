@@ -29,4 +29,9 @@ struct dns_config {
   __u64 expires_ns;
   // Non-zero to answer only queries sent to an address in dns_servers
   __u32 filter_servers;
+  // Length of zone, 0 for none
+  __u32 zone_len;
+  // A name, in lowercase wire format, under which every name is in dns_map:
+  // queries for other names under it get NXDOMAIN
+  __u8 zone[MAX_SUPPORTED_FQDN_LEN];
 };
