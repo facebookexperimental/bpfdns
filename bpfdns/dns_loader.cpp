@@ -150,10 +150,19 @@ struct DnsBpfMaps {
 };
 
 using RRsetKey = std::pair<DnsKey, uint16_t>;
+constexpr uint16_t kTypeA = 1;
+constexpr uint16_t kTypeCname = 5;
+constexpr uint16_t kTypeAaaa = 28;
 constexpr uint16_t kTypeSrv = 33;
 constexpr size_t kDnsHeaderLen = 12;
 // A pointer to the question's name, which owns the records of an rrset
 constexpr uint16_t kQuestionName = 0xc000 | kDnsHeaderLen;
+
+struct Cname {
+  std::vector<uint8_t> target;
+  uint32_t ttl;
+  std::vector<uint8_t> owner;
+};
 
 bool node_mode() {
   return !FLAGS_pin_dir.empty();
@@ -337,6 +346,31 @@ bool appendRecord(
   return true;
 }
 
+// A name in wire format, with its longest suffix that also ends the question's
+// name replaced by a pointer to it
+std::vector<uint8_t> compressAgainst(
+    const std::vector<uint8_t>& name,
+    const std::vector<uint8_t>& question) {
+  for (size_t q = 0; question[q] != 0; q += question[q] + 1) {
+    if (question.size() - q > name.size()) {
+      continue;
+    }
+    const size_t start = name.size() - (question.size() - q);
+    size_t label = 0;
+    while (label < start) {
+      label += name[label] + 1;
+    }
+    if (label == start &&
+        std::equal(
+            question.begin() + q, question.end(), name.begin() + start)) {
+      std::vector<uint8_t> compressed(name.begin(), name.begin() + start);
+      appendU16(compressed, 0xc000 | (kDnsHeaderLen + q));
+      return compressed;
+    }
+  }
+  return name;
+}
+
 // A name without the dot it may end with, or nullopt if it has an empty label
 std::optional<std::string> withoutTrailingDot(std::string name) {
   if (name.empty() || name.front() == '.' ||
@@ -411,6 +445,49 @@ std::optional<std::string> parseSrv(
   return std::nullopt;
 }
 
+// The CNAME for every query type, and for A and AAAA with the target's
+// addresses too when the names file lists the target
+void addCnameRrsets(
+    const DnsKey& key,
+    const Cname& cname,
+    const std::map<DnsKey, DnsEntry>& entries,
+    std::map<RRsetKey, dns_rrset>& rrsets) {
+  dns_rrset any{};
+  appendRecord(
+      any,
+      kQuestionName,
+      kTypeCname,
+      cname.ttl,
+      compressAgainst(cname.target, cname.owner));
+  rrsets[{key, DNS_RRSET_ANY_TYPE}] = any;
+  DnsKey target_key{};
+  std::copy(cname.target.begin(), cname.target.end(), target_key.begin());
+  const auto target = entries.find(target_key);
+  if (target == entries.end()) {
+    return;
+  }
+  // After the question and the fixed fields of the CNAME record, its target
+  // owns the addresses.
+  const uint16_t owner = 0xc000 | (kDnsHeaderLen + cname.owner.size() + 4 + 12);
+  const auto& record = target->second.record;
+  dns_rrset a = any;
+  for (uint32_t i = 0; i < record.a_count; i++) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&record.a_records[i]);
+    appendRecord(a, owner, kTypeA, record.ttl, {bytes, bytes + 4});
+  }
+  dns_rrset aaaa = any;
+  for (uint32_t i = 0; i < record.aaaa_count; i++) {
+    const auto* bytes = record.aaaa_records[i];
+    appendRecord(aaaa, owner, kTypeAaaa, record.ttl, {bytes, bytes + 16});
+  }
+  if (a.count > 1) {
+    rrsets[{key, kTypeA}] = a;
+  }
+  if (aaaa.count > 1) {
+    rrsets[{key, kTypeAaaa}] = aaaa;
+  }
+}
+
 // The zone of dns_config, as a name in lowercase wire format or empty for none.
 std::optional<std::string> set_zone(
     int config_fd,
@@ -452,6 +529,7 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
     return "Top-level JSON must be an object\n";
   }
   std::map<DnsKey, DnsEntry> desired_entries;
+  std::map<DnsKey, Cname> cnames;
   std::map<RRsetKey, dns_rrset> desired_rrsets;
   std::vector<uint8_t> zone;
   for (const auto& item : parsed_json.items()) {
@@ -462,10 +540,10 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
     }
     for (const auto& field : records_obj.items()) {
       const std::string& key = field.key();
-      if (key != "A" && key != "AAAA" && key != "SRV" && key != "ttl" &&
-          key != "zone") {
+      if (key != "A" && key != "AAAA" && key != "CNAME" && key != "SRV" &&
+          key != "ttl" && key != "zone") {
         return fmt::format(
-            "Unknown key \"{}\" for hostname {} (expected A, AAAA, SRV, ttl or zone)\n",
+            "Unknown key \"{}\" for hostname {} (expected A, AAAA, CNAME, SRV, ttl or zone)\n",
             key,
             hostname);
       }
@@ -522,11 +600,19 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
       return "FQDN too long for key: " + hostname;
     }
     std::copy(packet->begin(), packet->end(), fqdnVal.begin());
-    if (!desired_entries
-             .insert_or_assign(fqdnVal, DnsEntry{dns_records, hostname})
-             .second) {
+    if (desired_entries.count(fqdnVal) || cnames.count(fqdnVal)) {
       return fmt::format("Duplicate DNS name: {}\n", hostname);
     }
+    if (records_obj.contains("CNAME")) {
+      // A CNAME, with its ttl, is the only record of its name.
+      const auto target = targetName(records_obj["CNAME"]);
+      if (!target || records_obj.size() != 1u + records_obj.contains("ttl")) {
+        return "Invalid CNAME for hostname " + hostname;
+      }
+      cnames.emplace(fqdnVal, Cname{*target, dns_records.ttl, *packet});
+      continue;
+    }
+    desired_entries.emplace(fqdnVal, DnsEntry{dns_records, hostname});
     if (records_obj.contains("SRV")) {
       dns_rrset srv{};
       if (const auto error =
@@ -541,6 +627,9 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
       }
       zone = *packet;
     }
+  }
+  for (const auto& [key, cname] : cnames) {
+    addCnameRrsets(key, cname, desired_entries, desired_rrsets);
   }
   if (FLAGS_reload_names) {
     bpf_map_info info{};
