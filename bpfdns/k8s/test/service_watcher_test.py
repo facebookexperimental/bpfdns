@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from .. import service_watcher as sw
-from .fake_apiserver import bookmark, FakeApi, svc
+from .fake_apiserver import bookmark, eps, FakeApi, ns, svc
 
 
 def wait_for(condition, timeout=5.0):
@@ -435,6 +435,163 @@ class WatchTest(unittest.TestCase):
         )
         self.assertNotIn("fieldSelector", self.watches()[0])
 
+    def test_zone_watches_endpointslices(self):
+        self.api.add(svc("ns", "db", ["None"]))
+        self.api.add(
+            eps("ns", "db", "db-1", [{"addresses": ["10.0.0.1"], "hostname": "db-0"}])
+        )
+        self.api.slice_watches = [
+            [("initial",), ("wait", self.go), ("synced",), ("hang",)]
+        ]
+        self.start("--zone")
+        self.assertTrue(wait_for(lambda: self.w.synced and self.w.slices.initial))
+        time.sleep(0.3)
+        self.assertIsNone(self.names())
+        self.assertFalse(os.path.exists(self.heartbeat_file))
+        self.go.set()
+        db0 = {"A": ["10.0.0.1"], "ttl": 5}
+        self.assertTrue(
+            wait_for(
+                lambda: (self.names() or {}).get("db-0.db.ns.svc.cluster.local") == db0
+            )
+        )
+        self.assertTrue(wait_for(lambda: os.path.exists(self.heartbeat_file)))
+        _, params, _ = self.api.slice_requests[0]
+        self.assertEqual(params["labelSelector"], "service.kubernetes.io/headless")
+
+    def test_zone_answers_every_namespace(self):
+        self.api.add(svc("ns", "web"), ns("ns"), ns("kube-public"))
+        self.api.namespace_watches = [
+            [("initial",), ("synced",), ("wait", self.go)]
+            + [("event", "DELETED", ns("kube-public", rv="101")), ("hang",)]
+        ]
+        self.start("--zone")
+        zone = {
+            "svc.cluster.local": {"zone": True},
+            "ns.svc.cluster.local": {},
+            **expected("web"),
+        }
+        public = {"kube-public.svc.cluster.local": {}}
+        self.assertTrue(wait_for(lambda: self.names() == {**zone, **public}))
+        self.go.set()
+        self.assertTrue(wait_for(lambda: self.names() == zone))
+
+    def test_zone_waits_for_namespaces(self):
+        self.api.add(svc("ns", "web"), ns("kube-public"))
+        self.api.namespace_watches = [
+            [("initial",), ("wait", self.go), ("synced",), ("hang",)]
+        ]
+        self.start("--zone")
+        w = self.w
+        self.assertTrue(
+            wait_for(lambda: w.synced and w.slices.synced and w.namespaces.initial)
+        )
+        time.sleep(0.3)
+        self.assertIsNone(self.names())
+        self.assertFalse(os.path.exists(self.heartbeat_file))
+        self.go.set()
+        name = "kube-public.svc.cluster.local"
+        self.assertTrue(wait_for(lambda: (self.names() or {}).get(name) == {}))
+        self.assertTrue(wait_for(lambda: os.path.exists(self.heartbeat_file)))
+
+    def test_heartbeat_waits_for_current_namespaces(self):
+        expired = {"code": 410, "message": "expired"}
+        self.api.namespace_watches = [
+            [("initial",), ("synced",), ("wait", self.go), ("event", "ERROR", expired)],
+            [("hang",)],
+        ]
+        self.start("--zone")
+        self.assertTrue(wait_for(lambda: os.path.exists(self.heartbeat_file)))
+        self.go.set()
+        self.assertTrue(wait_for(lambda: len(self.api.namespace_requests) == 2))
+        last_beat = os.stat(self.heartbeat_file).st_mtime_ns
+        time.sleep(0.3)
+        self.assertEqual(os.stat(self.heartbeat_file).st_mtime_ns, last_beat)
+
+    def test_zone_without_namespace_access(self):
+        self.api.add(svc("ns", "web"), ns("ns"), ns("kube-public"))
+        self.api.namespace_watches = [[("status", 403)]]
+        with self.assertLogs(sw.logger, "WARNING") as logs:
+            self.start("--zone")
+            self.assertTrue(wait_for(lambda: os.path.exists(self.heartbeat_file)))
+            time.sleep(0.3)
+        names, web = self.names(), "web.ns.svc.cluster.local"
+        self.assertEqual(names[web], expected("web")[web])
+        self.assertEqual(names["ns.svc.cluster.local"], {})
+        self.assertNotIn("kube-public.svc.cluster.local", names)
+        self.assertEqual(len(self.api.namespace_requests), 1)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("only from Services", logs.output[0])
+
+    def test_namespace_access_revoked(self):
+        self.api.add(svc("ns", "web"), ns("ns"), ns("kube-public"))
+        expired = {"code": 410, "message": "expired"}
+        self.api.namespace_watches = [
+            [("initial",), ("synced",), ("wait", self.go), ("event", "ERROR", expired)],
+            [("status", 403)],
+        ]
+        name = "kube-public.svc.cluster.local"
+        with self.assertLogs(sw.logger, "WARNING"):
+            self.start("--zone")
+            self.assertTrue(wait_for(lambda: name in (self.names() or {})))
+            self.go.set()
+            self.assertTrue(wait_for(lambda: name not in (self.names() or {})))
+        self.assertEqual(self.names()["ns.svc.cluster.local"], {})
+
+
+class SliceTest(unittest.TestCase):
+    def names(self, *objects):
+        w = sw.Watcher(parse_args("--cluster_domain=cluster.local", "--zone"))
+        for o in objects:
+            watcher = w.slices if "addressType" in o else w
+            md = o["metadata"]
+            watcher._set(
+                watcher.state, (md["namespace"], md["name"]), watcher.render(o)
+            )
+        return w._names(0.0)
+
+    def test_ready_endpoints_and_hostnames(self):
+        v4 = [
+            {"addresses": ["10.0.0.1"], "hostname": "db-0"},
+            {
+                "addresses": ["10.0.0.2"],
+                "hostname": "db-1",
+                "conditions": {"ready": False},
+            },
+            {"addresses": ["10.0.0.3"], "conditions": {"ready": True}},
+        ]
+        v6 = [{"addresses": ["FD00::1"], "hostname": "db-0"}]
+        names = self.names(
+            svc("ns", "db", ["None"]),
+            eps("ns", "db", "db-v4", v4),
+            eps("ns", "db", "db-v6", v6, family="IPv6"),
+        )
+        self.assertEqual(
+            names["db.ns.svc.cluster.local"],
+            {"A": ["10.0.0.1", "10.0.0.3"], "AAAA": ["fd00::1"], "ttl": 5},
+        )
+        self.assertEqual(
+            names["db-0.db.ns.svc.cluster.local"],
+            {"A": ["10.0.0.1"], "AAAA": ["fd00::1"], "ttl": 5},
+        )
+        self.assertNotIn("db-1.db.ns.svc.cluster.local", names)
+
+    def test_skipped_slices_and_addresses(self):
+        names = self.names(
+            svc("ns", "db", ["None"]),
+            eps("ns", "db", "fqdn", [{"addresses": ["db.example.com"]}], family="FQDN"),
+            eps("ns", "db", "bad", [{"addresses": ["10.0.0.300", "fd00::1"]}]),
+            eps("ns", "gone", "gone", [{"addresses": ["10.0.0.4"], "hostname": "g-0"}]),
+        )
+        self.assertEqual(names["db.ns.svc.cluster.local"], {"ttl": 5})
+        self.assertNotIn("gone.ns.svc.cluster.local", names)
+        self.assertNotIn("g-0.gone.ns.svc.cluster.local", names)
+
+    def test_at_most_max_records(self):
+        endpoints = [{"addresses": [f"10.0.1.{i}"]} for i in range(sw.MAX_RECORDS + 8)]
+        names = self.names(svc("ns", "db", ["None"]), eps("ns", "db", "db", endpoints))
+        self.assertEqual(len(names["db.ns.svc.cluster.local"]["A"]), sw.MAX_RECORDS)
+
 
 class ZoneTest(unittest.TestCase):
     def watcher(self, *flags):
@@ -442,10 +599,12 @@ class ZoneTest(unittest.TestCase):
             parse_args("--cluster_domain=cluster.local", "--zone", *flags)
         )
 
-    def names(self, *services, flags=()):
+    def names(self, *objects, flags=()):
         w = self.watcher(*flags)
-        for s in services:
-            w.state[(s["metadata"]["namespace"], s["metadata"]["name"])] = w.render(s)
+        for o in objects:
+            watcher = w.namespaces if o.get("kind") == "Namespace" else w
+            md = o["metadata"]
+            watcher.state[(md.get("namespace"), md["name"])] = watcher.render(o)
         return w._names(0.0)
 
     def test_every_service_listed(self):
@@ -478,6 +637,16 @@ class ZoneTest(unittest.TestCase):
         names = self.names(
             svc("a", "web"), svc("b", "db", ["None"]), flags=["--max_names=4"]
         )
+        self.assertEqual(
+            names, {"web.a.svc.cluster.local": {"A": ["10.96.0.10"], "ttl": 5}}
+        )
+
+    def test_max_names_counts_namespaces(self):
+        # The zone svc.cluster.local, namespaces a and b, and web take 4 names.
+        objects = [svc("a", "web"), ns("a"), ns("b")]
+        names = self.names(*objects, flags=["--max_names=4"])
+        self.assertEqual(names["b.svc.cluster.local"], {})
+        names = self.names(*objects, flags=["--max_names=3"])
         self.assertEqual(
             names, {"web.a.svc.cluster.local": {"A": ["10.96.0.10"], "ttl": 5}}
         )

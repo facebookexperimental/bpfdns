@@ -3,7 +3,7 @@
 # This software may be used and distributed according to the terms of the
 # GNU General Public License version 2.
 
-"""A plain-HTTP stand-in for kube-apiserver's /api/v1/services."""
+"""A plain-HTTP kube-apiserver stand-in for Services, EndpointSlices and Namespaces."""
 
 import json
 import threading
@@ -20,6 +20,16 @@ def svc(ns, name, ips=("10.96.0.10",), kind="ClusterIP", rv="1", ctime="2026-01-
     return {"metadata": dict(md, creationTimestamp=ctime), "spec": spec}
 
 
+def eps(ns, svc_name, name, endpoints, family="IPv4", rv="1"):
+    labels = {"kubernetes.io/service-name": svc_name}
+    md = {"namespace": ns, "name": name, "resourceVersion": rv, "labels": labels}
+    return {"metadata": md, "addressType": family, "endpoints": endpoints}
+
+
+def ns(name, rv="1"):
+    return {"kind": "Namespace", "metadata": {"name": name, "resourceVersion": rv}}
+
+
 def bookmark(rv, initial_events_end=False):
     md = {"resourceVersion": rv}
     if initial_events_end:
@@ -28,7 +38,9 @@ def bookmark(rv, initial_events_end=False):
 
 
 class FakeApi:
-    """Serves `services` to the watcher.
+    """Serves `services`, `slices` and `namespaces` to the watcher; the last two
+    have their own `slice_watches`, `slice_requests`, `namespace_watches` and
+    `namespace_requests`.
 
     Lists page through `services`, or return the scripted `lists` responses.
     Every watch runs the next script in `watches`, a list of these actions:
@@ -41,6 +53,12 @@ class FakeApi:
 
     def __init__(self):
         self.services = {}
+        self.slices = {}
+        self.slice_watches = []
+        self.slice_requests = []
+        self.namespaces = {}
+        self.namespace_watches = []
+        self.namespace_requests = []
         self.rv = "100"
         self.lists = []  # (status, body, retry_after)
         self.watches = []
@@ -52,9 +70,20 @@ class FakeApi:
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def add(self, *services):
-        for s in services:
-            self.services[(s["metadata"]["namespace"], s["metadata"]["name"])] = s
+    def add(self, *objects):
+        for o in objects:
+            store = self.slices if "addressType" in o else self.services
+            if o.get("kind") == "Namespace":
+                store = self.namespaces
+            store[(o["metadata"].get("namespace"), o["metadata"]["name"])] = o
+
+    def resource(self, path):
+        """The objects, watch scripts and requests of the resource at path."""
+        if path.endswith("/endpointslices"):
+            return self.slices, self.slice_watches, self.slice_requests
+        if path.endswith("/namespaces"):
+            return self.namespaces, self.namespace_watches, self.namespace_requests
+        return self.services, self.watches, self.requests
 
     def close(self):
         self.closed.set()
@@ -70,13 +99,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         api = self.server.api
-        params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+        url = urllib.parse.urlsplit(self.path)
+        params = dict(urllib.parse.parse_qsl(url.query))
         auth = self.headers.get("Authorization")
-        api.requests.append((time.monotonic(), params, auth))
+        self.objects, watches, requests = api.resource(url.path)
+        requests.append((time.monotonic(), params, auth))
         if params.get("watch") != "1":
             self.list(api, params)
-        elif api.watches:
-            self.watch(api, api.watches.pop(0))
+        elif watches:
+            self.watch(api, watches.pop(0))
         elif params.get("sendInitialEvents") == "true":
             self.watch(api, [("initial",), ("synced",), ("hang",)])
         else:
@@ -95,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
     def list(self, api, params):
         if api.lists:
             return self.send_json(*api.lists.pop(0))
-        items = [api.services[key] for key in sorted(api.services)]
+        items = [self.objects[key] for key in sorted(self.objects)]
         start, limit = int(params.get("continue", 0)), int(params["limit"])
         meta = {"resourceVersion": api.rv}
         if start + limit < len(items):
@@ -122,8 +153,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def act(self, api, action, args):
         if action == "initial":
-            for key in sorted(api.services):
-                self.send_event(("event", "ADDED", api.services[key]))
+            for key in sorted(self.objects):
+                self.send_event(("event", "ADDED", self.objects[key]))
         elif action == "synced":
             self.send_event(bookmark(api.rv, initial_events_end=True))
         elif action == "event":
