@@ -423,3 +423,66 @@ class WatchTest(unittest.TestCase):
         self.assertEqual([p for _, p, _ in self.api.requests if "watch" not in p], [])
         initial = [w.get("sendInitialEvents") for w in self.watches()]
         self.assertEqual(initial, ["true"] * 6)
+
+    def test_zone_watches_every_service(self):
+        self.api.add(svc("ns", "web"), svc("ns", "headless", ["None"]))
+        self.start("--zone")
+        self.assertTrue(
+            wait_for(
+                lambda: (self.names() or {}).get("headless.ns.svc.cluster.local")
+                == {"ttl": 5}
+            )
+        )
+        self.assertNotIn("fieldSelector", self.watches()[0])
+
+
+class ZoneTest(unittest.TestCase):
+    def watcher(self, *flags):
+        return sw.Watcher(
+            parse_args("--cluster_domain=cluster.local", "--zone", *flags)
+        )
+
+    def names(self, *services, flags=()):
+        w = self.watcher(*flags)
+        for s in services:
+            w.state[(s["metadata"]["namespace"], s["metadata"]["name"])] = w.render(s)
+        return w._names(0.0)
+
+    def test_every_service_listed(self):
+        w = self.watcher()
+        for service in (
+            svc("ns", "headless", ["None"]),
+            svc("ns", "ext", None, "ExternalName"),
+            svc("ns", "invalid", ["fd00::zz"]),
+        ):
+            name = service["metadata"]["name"]
+            with self.subTest(name):
+                self.assertEqual(
+                    w.render(service)[1:], (f"{name}.ns.svc.cluster.local", {"ttl": 5})
+                )
+
+    def test_zone_names(self):
+        self.assertEqual(
+            self.names(svc("a", "web"), svc("b", "db", ["None"])),
+            {
+                "svc.cluster.local": {"zone": True},
+                "a.svc.cluster.local": {},
+                "b.svc.cluster.local": {},
+                "web.a.svc.cluster.local": {"A": ["10.96.0.10"], "ttl": 5},
+                "db.b.svc.cluster.local": {"ttl": 5},
+            },
+        )
+
+    def test_too_many_names_drop_the_zone(self):
+        # The zone takes 5 names, but only Services with records fit.
+        names = self.names(
+            svc("a", "web"), svc("b", "db", ["None"]), flags=["--max_names=4"]
+        )
+        self.assertEqual(
+            names, {"web.a.svc.cluster.local": {"A": ["10.96.0.10"], "ttl": 5}}
+        )
+
+    def test_exclude_namespaces_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertRaises(SystemExit, self.watcher, "--exclude_namespaces=a")
+        self.assertIn("--exclude_namespaces", err.getvalue())
