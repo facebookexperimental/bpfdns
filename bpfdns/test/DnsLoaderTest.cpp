@@ -21,6 +21,7 @@ using namespace std::chrono_literals;
 namespace {
 constexpr int kConfigFd = 43;
 constexpr int kLinkFd = 44;
+constexpr int kRrsetsFd = 45;
 
 struct LinkUpdate {
   int link_fd;
@@ -31,6 +32,7 @@ struct LinkUpdate {
 
 // NOLINTBEGIN(facebook-avoid-non-const-global-variables)
 std::map<DnsKey, dns_record> entries;
+std::map<std::pair<DnsKey, uint16_t>, dns_rrset> rrsets;
 dns_config config{};
 // The number of entries when config was last written
 size_t entries_at_config_write = 0;
@@ -38,6 +40,7 @@ int update_error = 0;
 int iterate_error = 0;
 int delete_error = 0;
 __u32 map_capacity = std::numeric_limits<__u32>::max();
+__u32 rrsets_capacity = std::numeric_limits<__u32>::max();
 bpf_link_info link_info{};
 int prog_get_error = 0;
 int link_update_error = 0;
@@ -50,6 +53,11 @@ DnsKey keyOf(const void* key) {
   DnsKey result{};
   memcpy(result.data(), key, result.size());
   return result;
+}
+
+std::pair<DnsKey, uint16_t> rrsetKeyOf(const void* key) {
+  const auto* rrset_key = static_cast<const dns_rrset_key*>(key);
+  return {keyOf(rrset_key->name), rrset_key->type};
 }
 
 // A name in wire format
@@ -81,6 +89,18 @@ std::string tooManyAddresses(
   }
   return json + "]}}";
 }
+
+// _x._tcp.keep.test with an SRV record to each target
+std::string srvNames(const std::vector<std::string>& targets) {
+  std::string records;
+  for (const auto& target : targets) {
+    records += fmt::format(
+        R"({}{{"priority":0,"weight":0,"port":1,"target":"{}"}})",
+        records.empty() ? "" : ",",
+        target);
+  }
+  return R"({"_x._tcp.keep.test":{"SRV":[)" + records + "]}}";
+}
 } // namespace
 
 extern "C" int __wrap_bpf_map_update_elem(
@@ -96,6 +116,14 @@ extern "C" int __wrap_bpf_map_update_elem(
   if (fd == kConfigFd) {
     config = *static_cast<const dns_config*>(value);
     entries_at_config_write = entries.size();
+    return 0;
+  }
+  if (fd == kRrsetsFd) {
+    if (!rrsets.count(rrsetKeyOf(key)) && rrsets.size() >= rrsets_capacity) {
+      errno = E2BIG;
+      return -1;
+    }
+    rrsets[rrsetKeyOf(key)] = *static_cast<const dns_rrset*>(value);
     return 0;
   }
   EXPECT_EQ(fd, 42);
@@ -116,6 +144,18 @@ __wrap_bpf_map_lookup_elem(int fd, const void* /* key */, void* value) {
 
 extern "C" int
 __wrap_bpf_map_get_next_key(int fd, const void* key, void* next) {
+  if (fd == kRrsetsFd) {
+    auto it = key ? rrsets.upper_bound(rrsetKeyOf(key)) : rrsets.begin();
+    if (it == rrsets.end()) {
+      errno = ENOENT;
+      return -1;
+    }
+    dns_rrset_key next_key{};
+    std::copy(it->first.first.begin(), it->first.first.end(), next_key.name);
+    next_key.type = it->first.second;
+    memcpy(next, &next_key, sizeof(next_key));
+    return 0;
+  }
   EXPECT_EQ(fd, 42);
   if (iterate_error) {
     errno = iterate_error;
@@ -132,6 +172,9 @@ __wrap_bpf_map_get_next_key(int fd, const void* key, void* next) {
 }
 
 extern "C" int __wrap_bpf_map_delete_elem(int fd, const void* key) {
+  if (fd == kRrsetsFd) {
+    return rrsets.erase(rrsetKeyOf(key)) ? 0 : (errno = ENOENT, -1);
+  }
   EXPECT_EQ(fd, 42);
   if (delete_error) {
     errno = delete_error;
@@ -150,8 +193,12 @@ __wrap_bpf_obj_get_info_by_fd(int fd, void* info, __u32* info_len) {
     memcpy(info, &link_info, sizeof(link_info));
     return 0;
   }
-  EXPECT_EQ(fd, 42);
   EXPECT_EQ(*info_len, sizeof(bpf_map_info));
+  if (fd == kRrsetsFd) {
+    static_cast<bpf_map_info*>(info)->max_entries = rrsets_capacity;
+    return 0;
+  }
+  EXPECT_EQ(fd, 42);
   static_cast<bpf_map_info*>(info)->max_entries = map_capacity;
   return 0;
 }
@@ -193,8 +240,9 @@ class DnsLoaderTest : public ::testing::Test {
     old_path_ = FLAGS_json_file_path;
     FLAGS_json_file_path = path;
     entries.clear();
+    rrsets.clear();
     config = {};
-    map_capacity = std::numeric_limits<__u32>::max();
+    map_capacity = rrsets_capacity = std::numeric_limits<__u32>::max();
     update_error = iterate_error = delete_error = 0;
   }
   void TearDown() override {
@@ -204,6 +252,10 @@ class DnsLoaderTest : public ::testing::Test {
   std::optional<std::string> load(const std::string& json) {
     std::ofstream(FLAGS_json_file_path) << json;
     return load_map_from_json(42, kConfigFd);
+  }
+  std::optional<std::string> loadWithRrsets(const std::string& json) {
+    std::ofstream(FLAGS_json_file_path) << json;
+    return load_map_from_json(42, kConfigFd, kRrsetsFd);
   }
   std::string old_path_;
 };
@@ -242,6 +294,7 @@ TEST_F(DnsLoaderTest, Load_InvalidConfig_PreservesExistingEntries) {
            R"({"":{}})",
            R"({".":{}})",
            R"({"keep..test":{}})",
+           R"({"keep.test..":{}})",
            R"({"keep.test":{},"keep.test.":{}})",
            R"({"keep.test":{},"KEEP.test":{}})",
            R"({"aaa.test":{},"keep.test":{"AAAA":["bad"]}})"}) {
@@ -275,6 +328,13 @@ TEST_F(DnsLoaderTest, Load_Zone_WrittenInLowercaseAfterNames) {
   ASSERT_FALSE(load(R"({"zone.test":{"zone":false}})"));
   EXPECT_EQ(config.zone_len, 0);
   EXPECT_EQ(config.zone[0], 0);
+}
+
+TEST_F(DnsLoaderTest, Load_ZoneWithTrailingDot_WrittenWithoutIt) {
+  ASSERT_FALSE(load(R"({"zone.test.":{"zone":true}})"));
+  const auto zone = wireName("zone.test");
+  ASSERT_EQ(config.zone_len, zone.size());
+  EXPECT_TRUE(std::equal(zone.begin(), zone.end(), config.zone));
 }
 
 TEST_F(DnsLoaderTest, Load_Failure_KeepsZone) {
@@ -770,4 +830,130 @@ TEST_F(UpdateLinkTest, MoveFailure_UnpinsOnlyDeadOrDuplicateLinks) {
     EXPECT_TRUE(update());
     EXPECT_EQ(pinned(), kept);
   }
+}
+
+TEST_F(DnsLoaderTest, Load_Srv_EncodedAsRrset) {
+  ASSERT_FALSE(loadWithRrsets(R"({"_http._tcp.Web.ns.svc.cluster.local":{
+      "ttl":30,
+      "SRV":[
+        {"priority":0,"weight":100,"port":80,"target":"web.ns.svc.cluster.local"},
+        {"priority":1,"weight":0,"port":8080,"target":"web-0.Web.ns.svc.cluster.local."},
+        {"priority":2,"weight":5,"port":53,"target":"db.example.com"}]}})"));
+  const auto name = nameKey("_http._tcp.web.ns.svc.cluster.local");
+  // Each record's fixed fields, priority, weight and port, then its target,
+  // which is not compressed
+  std::vector<uint8_t> expected;
+  for (const auto& part : std::vector<std::vector<uint8_t>>{
+           {0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 30, 0, 32, 0, 0, 0, 100, 0, 80},
+           wireName("web.ns.svc.cluster.local"),
+           {0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 30, 0, 38, 0, 1, 0, 0, 0x1f, 0x90},
+           wireName("web-0.web.ns.svc.cluster.local"),
+           {0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 30, 0, 22, 0, 2, 0, 5, 0, 53},
+           wireName("db.example.com")}) {
+    expected.insert(expected.end(), part.begin(), part.end());
+  }
+  ASSERT_EQ(rrsets.size(), 1);
+  const auto& rrset = rrsets.at({name, 33});
+  ASSERT_EQ(rrset.count, 3);
+  EXPECT_EQ(
+      (std::vector<uint16_t>(rrset.ends, rrset.ends + 3)),
+      (std::vector<uint16_t>{44, 94, 128}));
+  EXPECT_EQ(std::vector<uint8_t>(rrset.data, rrset.data + 128), expected);
+  // Other query types get empty answers in a zone.
+  EXPECT_EQ(entries.count(name), 1);
+}
+
+TEST_F(DnsLoaderTest, Load_Srv_InvalidRecords_PreserveRrsets) {
+  const std::string valid =
+      R"({"_x._tcp.keep.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"keep.test"}]}})";
+  ASSERT_FALSE(loadWithRrsets(valid));
+  for (
+      const auto& invalid : std::vector<std::string>{
+          R"({"_x._tcp.keep.test":{"SRV":{}}})",
+          R"({"_x._tcp.keep.test":{"SRV":[{"priority":0,"weight":0,"port":65536,"target":"keep.test"}]}})",
+          R"({"_x._tcp.keep.test":{"SRV":[{"priority":0,"weight":0,"port":1}]}})",
+          R"({"_x._tcp.keep.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"keep.test","x":1}]}})",
+          R"({"_x._tcp.keep.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"a..test"}]}})",
+          R"({"_x._tcp.keep.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"a.test.."}]}})"}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_TRUE(loadWithRrsets(invalid));
+    ASSERT_EQ(rrsets.size(), 1);
+    EXPECT_EQ(rrsets.begin()->second.count, 1);
+  }
+  // Without the dns_rrsets map
+  EXPECT_TRUE(load(valid));
+}
+
+TEST_F(DnsLoaderTest, Load_Srv_Over1024Bytes_KeepsFirstRecordsThatFit) {
+  // 16 records of 60 bytes, 42 of them the target, take 960 of the 1024 bytes.
+  // The next record, of 88 bytes, does not fit, and the 29-byte record after
+  // it is dropped too.
+  std::vector<std::string> targets(16, std::string(35, 'a') + ".test");
+  targets.push_back(std::string(63, 'b') + ".test");
+  targets.push_back("keep.test");
+  testing::internal::CaptureStderr();
+  const auto error = loadWithRrsets(srvNames(targets));
+  const auto log = testing::internal::GetCapturedStderr();
+  ASSERT_FALSE(error);
+  const auto& rrset = rrsets.at({nameKey("_x._tcp.keep.test"), 33});
+  EXPECT_EQ(rrset.count, 16);
+  EXPECT_EQ(rrset.ends[15], 16 * 60);
+  EXPECT_NE(
+      log.find("Dropped 2 of 18 SRV records for hostname _x._tcp.keep.test"),
+      std::string::npos);
+}
+
+TEST_F(DnsLoaderTest, Load_Srv_OverRecordCap_KeepsFirstRecords) {
+  // Distinct targets in reverse sorted order, whose 33 records of 28 bytes
+  // would fit in the byte limit
+  std::vector<std::string> targets;
+  for (int i = MAX_RRSET_RRS; i >= 0; i--) {
+    targets.push_back(fmt::format("t{:02}.test", i));
+  }
+  ASSERT_FALSE(loadWithRrsets(srvNames(targets)));
+  const auto& rrset = rrsets.at({nameKey("_x._tcp.keep.test"), 33});
+  // A record's target follows 18 bytes of fixed fields, priority, weight and
+  // port.
+  std::vector<std::vector<uint8_t>> kept;
+  for (uint32_t i = 0; i < rrset.count; i++) {
+    kept.emplace_back(
+        rrset.data + (i ? rrset.ends[i - 1] : 0) + 18,
+        rrset.data + rrset.ends[i]);
+  }
+  std::vector<std::vector<uint8_t>> expected;
+  for (int i = 0; i < MAX_RRSET_RRS; i++) {
+    expected.push_back(wireName(targets[i]));
+  }
+  EXPECT_EQ(kept, expected);
+}
+
+TEST_F(DnsLoaderTest, Load_Srv_InvalidRecordAfterLimits_PreservesRrsets) {
+  ASSERT_FALSE(loadWithRrsets(srvNames({"keep.test"})));
+  // Valid records beyond the limit (11 records of 88 bytes fit in the byte
+  // limit), then an invalid one
+  for (auto [limit, targets] :
+       std::vector<std::pair<std::string, std::vector<std::string>>>{
+           {"record cap",
+            std::vector<std::string>(MAX_RRSET_RRS + 1, "keep.test")},
+           {"byte limit",
+            std::vector<std::string>(12, std::string(63, 'a') + ".test")}}) {
+    targets.push_back("a..test");
+    SCOPED_TRACE(limit);
+    const auto error = loadWithRrsets(srvNames(targets));
+    ASSERT_TRUE(error);
+    EXPECT_NE(
+        error->find("Invalid SRV record for hostname"), std::string::npos);
+    EXPECT_EQ(rrsets.at({nameKey("_x._tcp.keep.test"), 33}).count, 1);
+  }
+}
+
+TEST_F(DnsLoaderTest, Load_StaleRrsets_Removed) {
+  ASSERT_FALSE(loadWithRrsets(
+      R"({"_x._tcp.a.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"a.test"}]}})"));
+  ASSERT_FALSE(loadWithRrsets(
+      R"({"_x._tcp.b.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"b.test"}]}})"));
+  ASSERT_EQ(rrsets.size(), 1);
+  EXPECT_EQ(rrsets.begin()->first.first, nameKey("_x._tcp.b.test"));
+  ASSERT_FALSE(loadWithRrsets("{}"));
+  EXPECT_TRUE(rrsets.empty());
 }
