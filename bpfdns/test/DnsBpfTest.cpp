@@ -1463,3 +1463,248 @@ TEST_F(DnsBpfTest, PassThrough_EdnsVersion1) {
   EXPECT_EQ(result.retval, XDP_PASS);
   EXPECT_EQ(result.data_out, pkt);
 }
+
+// --- Rrsets ---
+
+namespace {
+
+constexpr uint16_t kDnsTypeCname = 5;
+constexpr uint16_t kDnsTypeSrv = 33;
+const std::string kSrvName = "_http._tcp.web.ns.svc.cluster.local";
+
+// A record with the question's name as owner, class IN and TTL 30
+std::vector<uint8_t> rrsetRecord(
+    uint16_t type,
+    const std::vector<uint8_t>& rdata,
+    uint16_t owner = kDnsPointer) {
+  std::vector<uint8_t> rr{
+      static_cast<uint8_t>(owner >> 8),
+      static_cast<uint8_t>(owner),
+      static_cast<uint8_t>(type >> 8),
+      static_cast<uint8_t>(type),
+      0,
+      1,
+      0,
+      0,
+      0,
+      30,
+      static_cast<uint8_t>(rdata.size() >> 8),
+      static_cast<uint8_t>(rdata.size())};
+  rr.insert(rr.end(), rdata.begin(), rdata.end());
+  return rr;
+}
+
+// An SRV record to port on target, which is not compressed
+std::vector<uint8_t> srvRecord(
+    uint16_t port,
+    const std::string& target = "web.ns.svc.cluster.local") {
+  std::vector<uint8_t> rdata{
+      0, 0, 0, 10, static_cast<uint8_t>(port >> 8), static_cast<uint8_t>(port)};
+  const auto name = encodeDnsName(target);
+  rdata.insert(rdata.end(), name.begin(), name.end());
+  return rrsetRecord(kDnsTypeSrv, rdata);
+}
+
+std::vector<uint8_t> concat(const std::vector<std::vector<uint8_t>>& parts) {
+  std::vector<uint8_t> all;
+  for (const auto& part : parts) {
+    all.insert(all.end(), part.begin(), part.end());
+  }
+  return all;
+}
+
+} // namespace
+
+class DnsRrsetTest : public DnsBpfTest {
+ protected:
+  void addRrset(
+      const std::string& name,
+      uint16_t type,
+      const std::vector<std::vector<uint8_t>>& records) {
+    dns_rrset_key key{};
+    const auto wire = encodeDnsName(name);
+    std::copy(wire.begin(), wire.end(), key.name);
+    key.type = type;
+    dns_rrset rrset{};
+    uint32_t len = 0;
+    for (const auto& rr : records) {
+      std::copy(rr.begin(), rr.end(), rrset.data + len);
+      len += rr.size();
+      rrset.ends[rrset.count++] = len;
+    }
+    ASSERT_EQ(
+        bpf_map_update_elem(
+            bpf_map__fd(skel_->maps.dns_rrsets), &key, &rrset, BPF_ANY),
+        0);
+  }
+
+  // The answers of a reply, after checking the rest of its DNS message
+  static std::vector<uint8_t> answers(
+      const std::vector<uint8_t>& reply,
+      const std::string& name,
+      uint16_t qtype,
+      uint16_t ancount,
+      uint16_t arcount = 0) {
+    EXPECT_EQ(udpChecksumSum(reply, sizeof(struct ipv6hdr)), 0xffff);
+    EXPECT_EQ(readU16(reply, kDnsOff + 2), kDnsFlagQR | kDnsFlagAA);
+    EXPECT_EQ(readU16(reply, kDnsOff + 6), ancount);
+    EXPECT_EQ(readU16(reply, kDnsOff + 10), arcount);
+    const size_t off = kDnsOff + kDnsHeaderSize + encodeDnsName(name).size() +
+        kDnsQueryInfoSize;
+    EXPECT_EQ(readU16(reply, off - kDnsQueryInfoSize), qtype);
+    return {reply.begin() + off, reply.end() - (arcount ? kOptSize : 0)};
+  }
+};
+
+TEST_F(DnsRrsetTest, Response_Srv) {
+  const std::vector<std::vector<uint8_t>> records{
+      srvRecord(80), srvRecord(8080)};
+  addRrset(kSrvName, kDnsTypeSrv, records);
+  const auto result = runProgram(buildDnsQueryPacket(kSrvName, kDnsTypeSrv));
+  ASSERT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(
+      answers(result.data_out, kSrvName, kDnsTypeSrv, 2), concat(records));
+}
+
+TEST_F(DnsRrsetTest, Response_Cname_ForEveryType) {
+  const std::string name = "ext.ns.svc.cluster.local";
+  const auto cname =
+      rrsetRecord(kDnsTypeCname, encodeDnsName("db.example.com"));
+  addRrset(name, DNS_RRSET_ANY_TYPE, {cname});
+  for (const uint16_t type :
+       {kDnsQueryTypeA, kDnsQueryTypeAAAA, kDnsQueryTypeMX}) {
+    SCOPED_TRACE(type);
+    const auto result = runProgram(buildDnsQueryPacket(name, type));
+    ASSERT_EQ(result.retval, XDP_TX);
+    EXPECT_EQ(answers(result.data_out, name, type, 1), cname);
+  }
+}
+
+TEST_F(DnsRrsetTest, Response_Cname_RrsetOfTheTypeFirst) {
+  const std::string name = "ext.ns.svc.cluster.local";
+  const auto cname =
+      rrsetRecord(kDnsTypeCname, encodeDnsName("web.ns.svc.cluster.local"));
+  // The target's address, owned by the CNAME's target
+  const uint16_t target = 0xc000 |
+      (kDnsHeaderSize + encodeDnsName(name).size() + kDnsQueryInfoSize + 12);
+  const auto address = rrsetRecord(kDnsQueryTypeA, {10, 96, 0, 10}, target);
+  addRrset(name, kDnsQueryTypeA, {cname, address});
+  addRrset(name, DNS_RRSET_ANY_TYPE, {cname});
+  auto result = runProgram(buildDnsQueryPacket(name, kDnsQueryTypeA));
+  ASSERT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(
+      answers(result.data_out, name, kDnsQueryTypeA, 2),
+      concat({cname, address}));
+  result = runProgram(buildDnsQueryPacket(name, kDnsQueryTypeAAAA));
+  ASSERT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(answers(result.data_out, name, kDnsQueryTypeAAAA, 1), cname);
+}
+
+TEST_F(DnsRrsetTest, Response_RecordsThatFit) {
+  if (!tcSkel_) {
+    GTEST_SKIP() << "tcx_dns needs Linux 6.6 or newer";
+  }
+  // 32 records of 31 bytes
+  std::vector<std::vector<uint8_t>> records;
+  for (int i = 0; i < MAX_RRSET_RRS; i++) {
+    records.push_back(srvRecord(80, "pod-" + std::to_string(10 + i) + ".test"));
+  }
+  addRrset(kSrvName, kDnsTypeSrv, records);
+  // (512 - 12 - 37 - 4) / 31 records fit without EDNS.
+  auto result = runTc(buildDnsQueryPacket(kSrvName, kDnsTypeSrv));
+  ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+  EXPECT_EQ(
+      answers(result.data_out, kSrvName, kDnsTypeSrv, 14),
+      concat({records.begin(), records.begin() + 14}));
+  // All of them fit in an EDNS reply, whose tail is longer than 512 bytes.
+  result = runTc(buildDnsQueryPacket(kSrvName, kDnsTypeSrv, 1));
+  ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+  EXPECT_EQ(
+      answers(result.data_out, kSrvName, kDnsTypeSrv, MAX_RRSET_RRS, 1),
+      concat(records));
+}
+
+TEST_F(DnsRrsetTest, Response_Edns_CutShort_ValidChecksum) {
+  if (!tcSkel_) {
+    GTEST_SKIP() << "tcx_dns needs Linux 6.6 or newer";
+  }
+  const std::string name = "ext.ns.svc.cluster.local";
+  const uint16_t owner = 0xc000 |
+      (kDnsHeaderSize + encodeDnsName(name).size() + kDnsQueryInfoSize + 12);
+  // CNAME records of 38 and 39 bytes, then addresses of 16 bytes, so that the
+  // records that fit end 2 and 3 bytes past a multiple of 4. The address that
+  // follows them in the rrset must not get into the checksum.
+  for (const auto* target :
+       {"web.ns.svc.cluster.local", "web1.ns.svc.cluster.local"}) {
+    SCOPED_TRACE(target);
+    std::vector<std::vector<uint8_t>> records{
+        rrsetRecord(kDnsTypeCname, encodeDnsName(target))};
+    for (uint8_t i = 1; i < MAX_RRSET_RRS; i++) {
+      records.push_back(rrsetRecord(kDnsQueryTypeA, {192, 0, 2, i}, owner));
+    }
+    addRrset(name, kDnsQueryTypeA, records);
+    // XDP's growth leaves 197 bytes for answers, which hold 9 addresses.
+    auto pkt = buildDnsQueryPacket(name, kDnsQueryTypeA, 1);
+    auto result = runXdp(pkt);
+    ASSERT_EQ(result.retval, XDP_TX);
+    EXPECT_EQ(
+        answers(result.data_out, name, kDnsQueryTypeA, 10, 1),
+        concat({records.begin(), records.begin() + 10}));
+    // A 512-byte reply leaves 459, which hold 26.
+    writeU16(pkt, queryOptOff(name) + 3, 512);
+    result = runTc(pkt);
+    ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+    EXPECT_EQ(
+        answers(result.data_out, name, kDnsQueryTypeA, 27, 1),
+        concat({records.begin(), records.begin() + 27}));
+  }
+}
+
+TEST_F(DnsRrsetTest, PassThrough_FirstRecordDoesNotFit) {
+  const auto longestName = [](char letter) {
+    return std::string(63, letter) + "." + std::string(63, letter) + "." +
+        std::string(63, letter) + "." + std::string(61, letter);
+  };
+  // A CNAME record of 267 bytes between the longest names, for which a 512-byte
+  // reply has 241 bytes of room, and XDP 192
+  const std::string name = longestName('a');
+  addRrset(
+      name,
+      DNS_RRSET_ANY_TYPE,
+      {rrsetRecord(kDnsTypeCname, encodeDnsName(longestName('b')))});
+  const auto pkt = buildDnsQueryPacket(name, kDnsQueryTypeA);
+  const auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_PASS);
+  EXPECT_EQ(result.data_out, pkt);
+}
+
+TEST_F(DnsRrsetTest, Response_EmptyRrset_NoData) {
+  // As the loader writes for an empty list of SRV records
+  addRrset(kSrvName, kDnsTypeSrv, {});
+  const auto result = runProgram(buildDnsQueryPacket(kSrvName, kDnsTypeSrv));
+  ASSERT_EQ(result.retval, XDP_TX);
+  EXPECT_TRUE(answers(result.data_out, kSrvName, kDnsTypeSrv, 0).empty());
+}
+
+TEST_F(DnsRrsetTest, Response_NoDataForOtherTypesInZone) {
+  // DNS_QUERY_STATS_OTHER_KEY
+  constexpr uint32_t otherKey = 3;
+  const int nrCpus = libbpf_num_possible_cpus();
+  ASSERT_GT(nrCpus, 0);
+  setZone("example.internal");
+  addDnsRecord("www.example.internal", {htonl(0xC0A80001)}, {});
+  const auto result =
+      runProgram(buildDnsQueryPacket("www.example.internal", kDnsQueryTypeMX));
+  ASSERT_EQ(result.retval, XDP_TX);
+  EXPECT_TRUE(
+      answers(result.data_out, "www.example.internal", kDnsQueryTypeMX, 0)
+          .empty());
+  std::vector<uint64_t> perCpu(nrCpus);
+  ASSERT_EQ(
+      bpf_map_lookup_elem(
+          bpf_map__fd(skel_->maps.dns_stats), &otherKey, perCpu.data()),
+      0);
+  EXPECT_EQ(
+      std::accumulate(perCpu.begin(), perCpu.end(), uint64_t{0}),
+      tcSkel_ ? 2u : 1u);
+}
