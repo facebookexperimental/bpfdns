@@ -34,6 +34,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -65,6 +66,10 @@ constexpr auto kLoopPeriod = std::chrono::seconds(5);
 constexpr auto kNodeLoopPeriod = std::chrono::seconds(1);
 constexpr int kNodeLoopsPerStats = 60;
 constexpr auto kNetnsLogPeriod = std::chrono::seconds(60);
+constexpr auto kRedirectCheckPeriod = std::chrono::seconds(60);
+// Redirected queries over kRedirectCheckPeriod without any restored reply that
+// suggest the target does not answer
+constexpr uint64_t kStallQueries = 10;
 } // namespace
 
 DEFINE_string(attach_point, "tc", "Type of attach point, either tc or xdp");
@@ -162,6 +167,7 @@ struct DnsBpfMaps {
   int map_stats_fd;
   int config_fd;
   int rrsets_fd;
+  int redirect_stats_fd;
 };
 
 using RRsetKey = std::pair<DnsKey, uint16_t>;
@@ -422,6 +428,20 @@ std::optional<std::vector<uint8_t>> targetName(const nlohmann::json& target) {
 
 bool redirecting() {
   return !FLAGS_redirect_suffix.empty() || !FLAGS_redirect_to.empty();
+}
+
+// Whether a name in wire format is the zone or under it
+bool zone_contains(
+    const std::vector<uint8_t>& zone,
+    const std::vector<uint8_t>& name) {
+  for (size_t i = 0; !zone.empty() && i < name.size() && name[i] != 0;
+       i += name[i] + 1) {
+    if (name.size() - i == zone.size() &&
+        std::equal(zone.begin(), zone.end(), name.begin() + i)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // A redirect without names to answer needs a device of its own.
@@ -717,6 +737,11 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
   }
   if (const auto error = writeRrsets(rrsets_fd, desired_rrsets)) {
     return error;
+  }
+  const auto suffix = lowercase_wire_name(FLAGS_redirect_suffix);
+  if (suffix && zone_contains(zone, *suffix)) {
+    std::cerr << "Warning: the zone contains --redirect_suffix, so it answers "
+                 "queries for names under it instead of redirecting them\n";
   }
   // After the names, so that none of them gets NXDOMAIN while it loads
   return set_zone(config_fd, zone);
@@ -1037,15 +1062,20 @@ std::array<dns_redirect_target, 2> parse_redirect_to(const std::string& list) {
   return targets;
 }
 
-std::string describe_target(size_t index, const dns_redirect_target& target) {
+std::string target_address(size_t index, const dns_redirect_target& target) {
   std::array<char, INET6_ADDRSTRLEN> address{};
   inet_ntop(
       kTargetFamilies[index],
       index ? target.addr : target.addr + 12,
       address.data(),
       address.size());
-  return index ? fmt::format("[{}]:{}", address.data(), ntohs(target.port))
-               : fmt::format("{}:{}", address.data(), ntohs(target.port));
+  return address.data();
+}
+
+std::string describe_target(size_t index, const dns_redirect_target& target) {
+  const auto address = target_address(index, target);
+  return index ? fmt::format("[{}]:{}", address, ntohs(target.port))
+               : fmt::format("{}:{}", address, ntohs(target.port));
 }
 
 std::string describe_targets(const Redirect& redirect) {
@@ -1122,7 +1152,42 @@ int get_device_index() {
   return ifindex;
 }
 
-void print_stats(int map_stats_fd) {
+// The dns_redirect_stats counters, in the order of their keys
+constexpr std::array<const char*, 5> kRedirectCounters{
+    "Redirected queries",
+    "Restored replies",
+    "Unmatched replies",
+    "Truncated replies",
+    "Fragmented replies"};
+constexpr size_t kRedirected = 0;
+constexpr size_t kRestored = 1;
+using RedirectCounts = std::array<uint64_t, kRedirectCounters.size()>;
+
+std::optional<RedirectCounts> read_redirect_stats(int stats_fd) {
+  const int nr_cpus = libbpf_num_possible_cpus();
+  if (nr_cpus <= 0) {
+    return std::nullopt;
+  }
+  RedirectCounts counts{};
+  std::vector<uint64_t> values(nr_cpus);
+  for (uint32_t key = 0; key < counts.size(); key++) {
+    if (bpf_map_lookup_elem(stats_fd, &key, values.data()) != 0) {
+      return std::nullopt;
+    }
+    for (const auto value : values) {
+      counts[key] += value;
+    }
+  }
+  return counts;
+}
+
+bool redirect_stalled(const RedirectCounts& before, const RedirectCounts& now) {
+  return now[kRedirected] - before[kRedirected] >= kStallQueries &&
+      now[kRestored] == before[kRestored];
+}
+
+// With redirect_stats_fd -1 when no redirect is configured
+void print_stats(int map_stats_fd, int redirect_stats_fd) {
   uint32_t key = 0;
   int nr_cpus = libbpf_num_possible_cpus();
   if (nr_cpus <= 0) {
@@ -1181,6 +1246,18 @@ void print_stats(int map_stats_fd) {
   fmt::print("V6 hosts resolved:     {}\n", total_v6_hits);
   fmt::print("NXDOMAIN replies:      {}\n", total_nxdomain_replies);
   fmt::print("Other replies:         {}\n", total_other_replies);
+  if (redirect_stats_fd < 0) {
+    return;
+  }
+  const auto counts = read_redirect_stats(redirect_stats_fd);
+  if (!counts) {
+    std::cout << "Failed to lookup redirect stats map" << std::endl;
+    return;
+  }
+  for (size_t i = 0; i < counts->size(); i++) {
+    fmt::print(
+        "{:<23}{}\n", fmt::format("{}:", kRedirectCounters[i]), (*counts)[i]);
+  }
 }
 
 std::optional<std::string> pinMaps(
@@ -1261,6 +1338,7 @@ std::optional<AttachedProgram> attachProgram(
       bpf_map__fd(skel->maps.dns_stats),
       bpf_map__fd(skel->maps.dns_config),
       bpf_map__fd(skel->maps.dns_rrsets),
+      bpf_map__fd(skel->maps.dns_redirect_stats),
   };
   if (maps.map_fd < 0 || maps.map_stats_fd < 0 || maps.config_fd < 0 ||
       maps.rrsets_fd < 0) {
@@ -1582,7 +1660,7 @@ std::string receive_route(int sock, Route& route) {
 
 // The route to an address, looked up like "ip route get" does in the calling
 // thread's network namespace.
-[[maybe_unused]] Route route_to(int family, const std::string& address) {
+Route route_to(int family, const std::string& address) {
   Route route;
   struct {
     nlmsghdr header;
@@ -1633,6 +1711,119 @@ std::string receive_route(int sock, Route& route) {
         fmt::format("Failed to look up the route to {}: {}", address, error);
   }
   return route;
+}
+
+using RouteLookup = std::function<Route(int, const std::string&)>;
+
+std::string device_name(int ifindex) {
+  std::array<char, IF_NAMESIZE> name{};
+  return if_indextoname(ifindex, name.data())
+      ? std::string(name.data())
+      : fmt::format("device {}", ifindex);
+}
+
+// Why bpf_redirect_neigh on the device would not send queries along a route,
+// or an empty string
+std::string route_problem(const Route& route, int ifindex) {
+  if (!route.error.empty()) {
+    return route.error;
+  }
+  if (route.type != RTN_UNICAST) {
+    static constexpr std::array<const char*, 12> kTypes{
+        "unspec",
+        "unicast",
+        "local",
+        "broadcast",
+        "anycast",
+        "multicast",
+        "blackhole",
+        "unreachable",
+        "prohibit",
+        "throw",
+        "nat",
+        "xresolve"};
+    return route.type < kTypes.size()
+        ? fmt::format("its route is {}", kTypes[route.type])
+        : fmt::format("its route is of type {}", route.type);
+  }
+  if (route.ifindex != ifindex) {
+    return fmt::format(
+        "its route leaves through {}, not {}",
+        device_name(route.ifindex),
+        device_name(ifindex));
+  }
+  return "";
+}
+
+std::array<std::string, 2> route_problems(
+    const Redirect& redirect,
+    int ifindex,
+    const RouteLookup& lookup) {
+  std::array<std::string, 2> problems;
+  for (size_t i = 0; i < problems.size(); i++) {
+    const auto& target = redirect.targets[i];
+    if (target.port != 0) {
+      problems[i] = route_problem(
+          lookup(kTargetFamilies[i], target_address(i, target)), ifindex);
+    }
+  }
+  return problems;
+}
+
+void check_target_routes(
+    const Redirect& redirect,
+    int ifindex,
+    const RouteLookup& lookup = route_to) {
+  const auto problems = route_problems(redirect, ifindex, lookup);
+  for (size_t i = 0; i < problems.size(); i++) {
+    if (!problems[i].empty()) {
+      throw std::runtime_error(
+          fmt::format(
+              "Not redirecting to {}: {}",
+              describe_target(i, redirect.targets[i]),
+              problems[i]));
+    }
+  }
+}
+
+struct RedirectWatch {
+  Redirect redirect;
+  // The device in device mode, 0 in node mode
+  int ifindex = 0;
+  std::array<std::string, 2> route_problems;
+  std::optional<RedirectCounts> counts;
+};
+
+// Warns when a target's route changes, or when the target seems not to answer.
+void watch_redirect(RedirectWatch& watch, int stats_fd) {
+  const auto problems = watch.ifindex
+      ? route_problems(watch.redirect, watch.ifindex, route_to)
+      : watch.route_problems;
+  for (size_t i = 0; i < problems.size(); i++) {
+    if (problems[i] == watch.route_problems[i]) {
+      continue;
+    }
+    const auto target = describe_target(i, watch.redirect.targets[i]);
+    std::cerr
+        << (problems[i].empty()
+                ? fmt::format(
+                      "The route to {} leaves through {} again\n",
+                      target,
+                      device_name(watch.ifindex))
+                : fmt::format(
+                      "Warning: queries redirected to {} may be lost: {}\n",
+                      target,
+                      problems[i]));
+  }
+  watch.route_problems = problems;
+  const auto counts = read_redirect_stats(stats_fd);
+  if (counts && watch.counts && redirect_stalled(*watch.counts, *counts)) {
+    std::cerr << fmt::format(
+        "Warning: {} queries were redirected in the last {}s, but no reply was restored\n",
+        (*counts)[kRedirected] - (*watch.counts)[kRedirected],
+        kRedirectCheckPeriod.count());
+  }
+  watch.counts = counts;
 }
 
 struct NetnsLink {
@@ -1884,7 +2075,8 @@ void increaseMemlockLimit() {
     std::optional<std::filesystem::file_time_type> json_mtime,
     std::optional<std::filesystem::file_time_type> failed_json_mtime,
     int pin_dir_fd,
-    NodeLinks& node) {
+    NodeLinks& node,
+    std::optional<RedirectWatch>& watch) {
   fmt::print("\nDNS BPF Handler is running...\n");
   bool extending = false;
   for (uint64_t loop = 0;; loop++) {
@@ -1896,7 +2088,10 @@ void increaseMemlockLimit() {
       reconcile_links(node);
     }
     if (loop % (node_mode() ? kNodeLoopsPerStats : 1) == 0) {
-      print_stats(maps.map_stats_fd);
+      print_stats(maps.map_stats_fd, watch ? maps.redirect_stats_fd : -1);
+    }
+    if (watch && loop % (kRedirectCheckPeriod / loop_period()) == 0) {
+      watch_redirect(*watch, maps.redirect_stats_fd);
     }
     // NOLINTNEXTLINE(facebook-hte-BadCall-sleep_for)
     std::this_thread::sleep_for(loop_period());
@@ -1945,6 +2140,9 @@ int main(int argc, char** argv) {
       fmt::print("Answering queries sent to {}\n", address.data());
     }
     const auto redirect = parse_redirect();
+    if (redirect && !node_mode()) {
+      check_target_routes(*redirect, get_device_index());
+    }
     if (redirect) {
       fmt::print(
           "Redirecting queries for names under {} to {}\n",
@@ -1976,7 +2174,13 @@ int main(int argc, char** argv) {
         node_mode() && FLAGS_migrate_pinned_links ? program_id(program.prog_fd)
                                                   : 0,
         {}};
-    runStatsLoop(program.maps, json_mtime, failed_json_mtime, pin_dir_fd, node);
+    std::optional<RedirectWatch> watch;
+    if (redirect) {
+      watch = RedirectWatch{
+          *redirect, node_mode() ? 0 : get_device_index(), {}, std::nullopt};
+    }
+    runStatsLoop(
+        program.maps, json_mtime, failed_json_mtime, pin_dir_fd, node, watch);
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << "\n";
     return 1;
