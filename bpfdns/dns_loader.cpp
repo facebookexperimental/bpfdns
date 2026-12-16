@@ -146,7 +146,14 @@ struct DnsBpfMaps {
   int map_fd;
   int map_stats_fd;
   int config_fd;
+  int rrsets_fd;
 };
+
+using RRsetKey = std::pair<DnsKey, uint16_t>;
+constexpr uint16_t kTypeSrv = 33;
+constexpr size_t kDnsHeaderLen = 12;
+// A pointer to the question's name, which owns the records of an rrset
+constexpr uint16_t kQuestionName = 0xc000 | kDnsHeaderLen;
 
 bool node_mode() {
   return !FLAGS_pin_dir.empty();
@@ -260,6 +267,150 @@ std::optional<std::string> removeStaleEntries(
   return std::nullopt;
 }
 
+// Removes stale rrsets first, which leaves room for the new ones.
+std::optional<std::string> writeRrsets(
+    int rrsets_fd,
+    const std::map<RRsetKey, dns_rrset>& rrsets) {
+  if (rrsets_fd < 0) {
+    return rrsets.empty()
+        ? std::nullopt
+        : std::optional<std::string>("No dns_rrsets map to write");
+  }
+  std::vector<dns_rrset_key> stale_keys;
+  dns_rrset_key key{};
+  int ret = bpf_map_get_next_key(rrsets_fd, nullptr, &key);
+  for (; ret == 0; ret = bpf_map_get_next_key(rrsets_fd, &key, &key)) {
+    DnsKey name{};
+    std::copy(std::begin(key.name), std::end(key.name), name.begin());
+    if (!rrsets.count({name, key.type})) {
+      stale_keys.push_back(key);
+    }
+  }
+  if (errno != ENOENT) {
+    return "Failed to iterate dns_rrsets: " +
+        std::generic_category().message(errno);
+  }
+  for (const auto& stale_key : stale_keys) {
+    if (bpf_map_delete_elem(rrsets_fd, &stale_key) != 0 && errno != ENOENT) {
+      return "Failed to delete stale dns_rrsets entry: " +
+          std::generic_category().message(errno);
+    }
+  }
+  for (const auto& [name, rrset] : rrsets) {
+    dns_rrset_key map_key{};
+    std::copy(name.first.begin(), name.first.end(), map_key.name);
+    map_key.type = name.second;
+    if (bpf_map_update_elem(rrsets_fd, &map_key, &rrset, BPF_ANY) != 0) {
+      return "Failed to update dns_rrsets: " +
+          std::generic_category().message(errno);
+    }
+  }
+  return std::nullopt;
+}
+
+void appendU16(std::vector<uint8_t>& out, uint32_t value) {
+  out.push_back(static_cast<uint8_t>(value >> 8));
+  out.push_back(static_cast<uint8_t>(value));
+}
+
+// Appends a record of class IN to an rrset, unless it doesn't fit.
+bool appendRecord(
+    dns_rrset& rrset,
+    uint16_t owner,
+    uint16_t type,
+    uint32_t ttl,
+    const std::vector<uint8_t>& rdata) {
+  std::vector<uint8_t> record;
+  for (const uint32_t field : {owner, type, uint16_t{1}}) {
+    appendU16(record, field);
+  }
+  appendU16(record, ttl >> 16);
+  appendU16(record, ttl);
+  appendU16(record, rdata.size());
+  record.insert(record.end(), rdata.begin(), rdata.end());
+  const uint32_t len = rrset.count ? rrset.ends[rrset.count - 1] : 0;
+  if (rrset.count >= MAX_RRSET_RRS || len + record.size() > MAX_RRSET_LEN) {
+    return false;
+  }
+  std::copy(record.begin(), record.end(), rrset.data + len);
+  rrset.ends[rrset.count++] = len + record.size();
+  return true;
+}
+
+// A name without the dot it may end with, or nullopt if it has an empty label
+std::optional<std::string> withoutTrailingDot(std::string name) {
+  if (name.empty() || name.front() == '.' ||
+      name.find("..") != std::string::npos) {
+    return std::nullopt;
+  }
+  if (name.back() == '.') {
+    name.pop_back();
+  }
+  return name;
+}
+
+// A record's target in lowercase wire format; it may end with a dot.
+std::optional<std::vector<uint8_t>> targetName(const nlohmann::json& target) {
+  if (!target.is_string()) {
+    return std::nullopt;
+  }
+  const auto name = withoutTrailingDot(target.get<std::string>());
+  if (!name) {
+    return std::nullopt;
+  }
+  auto wire = convert_fqdn(lowercase(*name));
+  if (!wire || wire->size() >= MAX_SUPPORTED_FQDN_LEN) {
+    return std::nullopt;
+  }
+  return wire;
+}
+
+// Keeps the first SRV records that fit in the rrset, and drops the rest.
+std::optional<std::string> parseSrv(
+    const nlohmann::json& records,
+    const std::string& hostname,
+    uint32_t ttl,
+    dns_rrset& rrset) {
+  if (!records.is_array()) {
+    return "Invalid SRV records for hostname " + hostname;
+  }
+  size_t dropped = 0;
+  for (const auto& srv : records) {
+    const auto invalid = "Invalid SRV record for hostname " + hostname + ": " +
+        describeValue(srv);
+    if (!srv.is_object() || srv.size() != 4 || !srv.contains("target")) {
+      return invalid;
+    }
+    std::vector<uint8_t> rdata;
+    for (const auto* field : {"priority", "weight", "port"}) {
+      if (!srv.contains(field) || !srv[field].is_number_unsigned() ||
+          srv[field].get<uint64_t>() > UINT16_MAX) {
+        return invalid;
+      }
+      appendU16(rdata, srv[field].get<uint32_t>());
+    }
+    const auto target = targetName(srv["target"]);
+    if (!target) {
+      return invalid;
+    }
+    // Unlike a CNAME's, an SRV target must not be compressed (RFC 2782).
+    rdata.insert(rdata.end(), target->begin(), target->end());
+    if (dropped || !appendRecord(rrset, kQuestionName, kTypeSrv, ttl, rdata)) {
+      dropped++;
+    }
+  }
+  if (dropped) {
+    std::cerr << fmt::format(
+        "Dropped {} of {} SRV records for hostname {}: an rrset holds up to {} records and {} bytes\n",
+        dropped,
+        records.size(),
+        hostname,
+        MAX_RRSET_RRS,
+        MAX_RRSET_LEN);
+  }
+  return std::nullopt;
+}
+
 // The zone of dns_config, as a name in lowercase wire format or empty for none.
 std::optional<std::string> set_zone(
     int config_fd,
@@ -280,7 +431,8 @@ std::optional<std::string> set_zone(
   return std::nullopt;
 }
 
-std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
+std::optional<std::string>
+load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
   if (FLAGS_json_file_path.empty()) {
     return "No JSON file path specified. Use --json_file_path flag.\n";
   }
@@ -300,6 +452,7 @@ std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
     return "Top-level JSON must be an object\n";
   }
   std::map<DnsKey, DnsEntry> desired_entries;
+  std::map<RRsetKey, dns_rrset> desired_rrsets;
   std::vector<uint8_t> zone;
   for (const auto& item : parsed_json.items()) {
     const std::string& hostname = item.key();
@@ -309,9 +462,10 @@ std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
     }
     for (const auto& field : records_obj.items()) {
       const std::string& key = field.key();
-      if (key != "A" && key != "AAAA" && key != "ttl" && key != "zone") {
+      if (key != "A" && key != "AAAA" && key != "SRV" && key != "ttl" &&
+          key != "zone") {
         return fmt::format(
-            "Unknown key \"{}\" for hostname {} (expected A, AAAA, ttl or zone)\n",
+            "Unknown key \"{}\" for hostname {} (expected A, AAAA, SRV, ttl or zone)\n",
             key,
             hostname);
       }
@@ -355,11 +509,11 @@ std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
       return "Invalid A/AAAA records for hostname " + hostname;
     }
 
-    if (hostname.empty() || hostname.front() == '.' ||
-        hostname.find("..") != std::string::npos) {
+    const auto name = withoutTrailingDot(hostname);
+    if (!name) {
       return fmt::format("Invalid DNS name: \"{}\"\n", hostname);
     }
-    const auto packet = convert_fqdn(lowercase(hostname));
+    const auto packet = convert_fqdn(lowercase(*name));
     if (!packet.has_value()) {
       return "Failed to convert FQDN to DNS packet: " + hostname;
     }
@@ -372,6 +526,14 @@ std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
              .insert_or_assign(fqdnVal, DnsEntry{dns_records, hostname})
              .second) {
       return fmt::format("Duplicate DNS name: {}\n", hostname);
+    }
+    if (records_obj.contains("SRV")) {
+      dns_rrset srv{};
+      if (const auto error =
+              parseSrv(records_obj["SRV"], hostname, dns_records.ttl, srv)) {
+        return error;
+      }
+      desired_rrsets[{fqdnVal, kTypeSrv}] = srv;
     }
     if (is_zone) {
       if (!zone.empty()) {
@@ -391,6 +553,17 @@ std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
       return "Too many DNS names for dns_map; keeping the current names\n";
     }
   }
+  if (rrsets_fd >= 0) {
+    bpf_map_info info{};
+    uint32_t info_size = sizeof(info);
+    if (bpf_obj_get_info_by_fd(rrsets_fd, &info, &info_size) != 0) {
+      return "Failed to read dns_rrsets capacity: " +
+          std::generic_category().message(errno) + "\n";
+    }
+    if (desired_rrsets.size() > info.max_entries) {
+      return "Too many SRV and CNAME rrsets for dns_rrsets; keeping the current names\n";
+    }
+  }
   for (const auto& [key, entry] : desired_entries) {
     int ret = bpf_map_update_elem(map_fd, key.data(), &entry.record, BPF_ANY);
     if (ret != 0 && errno == E2BIG) {
@@ -405,6 +578,9 @@ std::optional<std::string> load_map_from_json(int map_fd, int config_fd) {
     }
   }
   if (const auto error = removeStaleEntries(map_fd, desired_entries)) {
+    return error;
+  }
+  if (const auto error = writeRrsets(rrsets_fd, desired_rrsets)) {
     return error;
   }
   // After the names, so that none of them gets NXDOMAIN while it loads
@@ -448,7 +624,8 @@ void reload_map_if_changed(
     int map_fd,
     int config_fd,
     std::optional<std::filesystem::file_time_type>& json_mtime,
-    std::optional<std::filesystem::file_time_type>& failed_json_mtime) {
+    std::optional<std::filesystem::file_time_type>& failed_json_mtime,
+    int rrsets_fd = -1) {
   if (!FLAGS_reload_names) {
     return;
   }
@@ -460,7 +637,7 @@ void reload_map_if_changed(
     return;
   }
   fmt::print("Reloading {}\n", FLAGS_json_file_path);
-  if (const auto error = load_map_from_json(map_fd, config_fd)) {
+  if (const auto error = load_map_from_json(map_fd, config_fd, rrsets_fd)) {
     json_mtime.reset();
     failed_json_mtime = mtime;
     print_load_error(
@@ -754,8 +931,10 @@ std::optional<AttachedProgram> attachProgram(
       bpf_map__fd(skel->maps.dns_map),
       bpf_map__fd(skel->maps.dns_stats),
       bpf_map__fd(skel->maps.dns_config),
+      bpf_map__fd(skel->maps.dns_rrsets),
   };
-  if (maps.map_fd < 0 || maps.map_stats_fd < 0 || maps.config_fd < 0) {
+  if (maps.map_fd < 0 || maps.map_stats_fd < 0 || maps.config_fd < 0 ||
+      maps.rrsets_fd < 0) {
     std::cerr << "Failed to find DNS map fds\n";
     return std::nullopt;
   }
@@ -1237,7 +1416,11 @@ void increaseMemlockLimit() {
     // NOLINTNEXTLINE(facebook-hte-BadCall-sleep_for)
     std::this_thread::sleep_for(loop_period());
     reload_map_if_changed(
-        maps.map_fd, maps.config_fd, json_mtime, failed_json_mtime);
+        maps.map_fd,
+        maps.config_fd,
+        json_mtime,
+        failed_json_mtime,
+        maps.rrsets_fd);
   }
 }
 
@@ -1280,8 +1463,10 @@ int main(int argc, char** argv) {
     fmt::print("Loaded and attached to {}\n", FLAGS_attach_point);
     auto json_mtime = FLAGS_reload_names ? json_file_mtime() : std::nullopt;
     std::optional<std::filesystem::file_time_type> failed_json_mtime;
-    if (const auto errStr =
-            load_map_from_json(program.maps.map_fd, program.maps.config_fd)) {
+    if (const auto errStr = load_map_from_json(
+            program.maps.map_fd,
+            program.maps.config_fd,
+            program.maps.rrsets_fd)) {
       if (!node_mode()) {
         throw std::runtime_error(
             fmt::format("Failed to update maps: {}", *errStr));
