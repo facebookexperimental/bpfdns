@@ -26,6 +26,7 @@ import urllib.parse
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 FIELD_SELECTOR = "spec.clusterIP!=None,spec.type!=ExternalName"
 INITIAL_EVENTS_END = "k8s.io/initial-events-end"
+HEADLESS_LABEL = "service.kubernetes.io/headless"
 MAX_RECORDS = 32  # addresses per family, as in dns.shared.h
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -46,10 +47,25 @@ class NoStreamingList(Exception):
     """The API server did not stream the initial list."""
 
 
+class Forbidden(Exception):
+    """The API server refused the request for lack of permission."""
+
+
 def valid_name(name):
     labels = name.encode().split(b".")
     # dns_loader takes names of at most 255 bytes in wire format.
     return all(0 < len(label) < 64 for label in labels) and len(name.encode()) <= 253
+
+
+def valid_address(address, family):
+    """address in canonical form if it is an unscoped address of family."""
+    with contextlib.suppress(ValueError):
+        addr = ipaddress.ip_address(address)
+        if addr.version == (4 if family == "A" else 6) and not getattr(
+            addr, "scope_id", None
+        ):
+            return str(addr)
+    return None
 
 
 def cluster_domain(resolv_conf):
@@ -80,6 +96,9 @@ def read_lines(resp, lines):
 
 
 class Watcher:
+    """Watches the Services and writes the names file."""
+
+    path = "/api/v1/services"
     page_size = 500
     debounce = 0.5
     max_delay = 2.0
@@ -90,12 +109,13 @@ class Watcher:
     backoff_cap = 30.0
     tick = 0.1
 
-    def __init__(self, args):
+    def __init__(self, args, parent=None):
         self.args = args
         self.exclude = set(filter(None, args.exclude_namespaces.split(",")))
-        self.state = {}  # (namespace, name) -> (creationTimestamp, fqdn, entry)
+        self.state = {}  # (namespace, name) -> render(object)
         self.initial = None  # the state a streaming list is building
         self.rv = None
+        self.synced = False  # whether a list has completed
         self.failures = 0
         self.streaming = True
         self.early_ends = 0  # streaming lists in a row that ended before the bookmark
@@ -103,7 +123,14 @@ class Watcher:
         self.pending = None  # time of the first change not written yet
         self.last_change = self.last_heard = 0.0
         self.last_beat = self.cap_logged = float("-inf")
-        self.stop = threading.Event()
+        self.parent = parent or self
+        self.lock = parent.lock if parent else threading.Lock()
+        self.stop = parent.stop if parent else threading.Event()
+        # A zone answers for headless Services from their EndpointSlices, and
+        # for every namespace.
+        zone = args.zone and not parent
+        self.slices = SliceWatcher(args, self) if zone else None
+        self.namespaces = NamespaceWatcher(args, self) if zone else None
 
     def render(self, svc):
         """(creationTimestamp, fqdn, entry) of a Service bpfdns answers, or None."""
@@ -144,7 +171,15 @@ class Watcher:
             return None
         return records or None
 
+    def selector(self, listing):
+        """Narrows a list or watch to the objects that the names come from."""
+        if listing or self.args.zone or not self.streaming:
+            return {}
+        return {"fieldSelector": FIELD_SELECTOR}
+
     def run(self):
+        for watcher in filter(None, (self.slices, self.namespaces)):
+            threading.Thread(target=watcher.run, daemon=True).start()
         while not self.stop.is_set():
             delay = 0.0
             try:
@@ -172,7 +207,7 @@ class Watcher:
             self.stop.wait(self.tick)
 
     def _get(self, params):
-        """Connection and response of a successful GET /api/v1/services."""
+        """Connection and response of a successful GET of path."""
         url = urllib.parse.urlsplit(self.args.apiserver)
         if url.scheme == "https":
             # Read the CA bundle and the token for every connection: both rotate.
@@ -188,7 +223,7 @@ class Watcher:
                 with open(self.args.token_file) as f:
                     headers["Authorization"] = "Bearer " + f.read().strip()
             query = urllib.parse.urlencode(params)
-            conn.request("GET", f"/api/v1/services?{query}", headers=headers)
+            conn.request("GET", f"{self.path}?{query}", headers=headers)
             resp = conn.getresponse()
             if resp.status == 200:
                 cleanup.pop_all()
@@ -202,7 +237,7 @@ class Watcher:
         raise error(resp.status, message, resp.getheader("Retry-After"))
 
     def _list(self):
-        state, params = {}, {"limit": self.page_size}
+        state, params = {}, {"limit": self.page_size, **self.selector(True)}
         while True:
             conn, resp = self._get(params)
             try:
@@ -221,9 +256,7 @@ class Watcher:
     def _watch(self):
         params = {"watch": 1, "allowWatchBookmarks": "true"}
         params["timeoutSeconds"] = random.randint(*self.watch_timeout)
-        # A zone needs headless and ExternalName Services too.
-        if self.streaming and not self.args.zone:
-            params["fieldSelector"] = FIELD_SELECTOR
+        params.update(self.selector(False))
         if self.rv is None:
             params.update(sendInitialEvents="true", resourceVersionMatch="NotOlderThan")
         else:
@@ -301,43 +334,62 @@ class Watcher:
             self.last_heard = time.monotonic()
 
     def _set(self, state, key, value):
-        if state.get(key) == value:
-            return
-        if value is None:
-            del state[key]
-        else:
-            state[key] = value
-        if state is self.state:
-            self._changed()
+        with self.lock:
+            if state.get(key) == value:
+                return
+            if value is None:
+                del state[key]
+            else:
+                state[key] = value
+            if state is self.state:
+                self._changed()
 
     def _changed(self):
-        self.last_change = time.monotonic()
-        if self.pending is None:
-            self.pending = self.last_change
+        parent = self.parent
+        parent.last_change = time.monotonic()
+        if parent.pending is None:
+            parent.pending = parent.last_change
 
     def _synced(self, state, rv):
-        self.state, self.rv = state, rv
-        self.last_heard = time.monotonic()
-        self._changed()
+        with self.lock:
+            self.state, self.rv, self.synced = state, rv, True
+            self.last_heard = time.monotonic()
+            self._changed()
 
     def _tick(self):
+        if self.parent is not self:
+            return self.parent._tick()
         now = time.monotonic()
         try:
-            if self.pending is not None and now >= min(
-                self.last_change + self.debounce, self.pending + self.max_delay
-            ):
-                self._flush(now)
-            if (
-                self.args.heartbeat_file
-                and self.rv is not None
-                and self.pending is None
-                and now - self.last_heard < self.args.max_stale_s
-                and now - self.last_beat >= self.beat_interval
-            ):
-                pathlib.Path(self.args.heartbeat_file).touch()
-                self.last_beat = now
+            with self.lock:
+                # Every watch's first list completes before anything is written.
+                if (
+                    self.pending is not None
+                    and all(w.synced for w in (self, self.slices, self.namespaces) if w)
+                    and now
+                    >= min(
+                        self.last_change + self.debounce, self.pending + self.max_delay
+                    )
+                ):
+                    self._flush(now)
+                if (
+                    self.args.heartbeat_file
+                    and self.pending is None
+                    and self._current(now)
+                    and now - self.last_beat >= self.beat_interval
+                ):
+                    pathlib.Path(self.args.heartbeat_file).touch()
+                    self.last_beat = now
         except OSError as e:
             raise SystemExit(f"service_watcher: {e}") from e
+
+    def _current(self, now):
+        """Whether every watch has synced and heard from the API server lately."""
+        return all(
+            w.rv is not None and now - w.last_heard < self.args.max_stale_s
+            for w in (self, self.slices, self.namespaces)
+            if w
+        )
 
     def _flush(self, now):
         names = self._names(now)
@@ -353,10 +405,18 @@ class Watcher:
         services = sorted(self.state.values(), key=lambda value: value[:2])
         if self.args.zone:
             domain = self.args.cluster_domain
-            names = {fqdn: entry for _, fqdn, entry in services}
-            # <ns>.svc.<domain> and the zone, svc.<domain>, get empty answers.
-            names.update({fqdn.split(".", 1)[1]: {} for fqdn in list(names)})
+            # Every namespace and the zone, svc.<domain>, get empty answers; a
+            # Service can arrive before its namespace.
+            names = {fqdn.split(".", 1)[1]: {} for _, fqdn, _ in services}
+            if self.namespaces:
+                names.update({name: {} for name in self.namespaces.state.values()})
             names.update({f"svc.{domain}": {"zone": True}})
+            listed = {fqdn: entry for _, fqdn, entry in services}
+            names.update(listed)
+            # A slice can briefly outlive its Service.
+            for fqdn, entry in self.slices.names().items():
+                if fqdn in listed or fqdn.split(".", 1)[1] in listed:
+                    names[fqdn] = entry
             if len(names) <= self.args.max_names:
                 return names
             self._log_cap(now, "too many names for a zone; leaving misses to DNS")
@@ -371,6 +431,89 @@ class Watcher:
         if now - self.cap_logged >= 60:
             logger.warning(message)
             self.cap_logged = now
+
+
+class SliceWatcher(Watcher):
+    """Watches the EndpointSlices of headless Services for their addresses."""
+
+    path = "/apis/discovery.k8s.io/v1/endpointslices"
+
+    def selector(self, listing):
+        return {"labelSelector": HEADLESS_LABEL}
+
+    def render(self, eps):
+        """(namespace, Service, family, ((hostname, addresses), ...)) of the
+        ready endpoints of an EndpointSlice, or None."""
+        md = eps.get("metadata") or {}
+        ns = md.get("namespace")
+        svc = (md.get("labels") or {}).get("kubernetes.io/service-name")
+        family = {"IPv4": "A", "IPv6": "AAAA"}.get(eps.get("addressType"))
+        if not ns or not svc or not family:
+            return None
+        # The EndpointSlice controller marks every endpoint ready when the
+        # Service publishes not-ready addresses, and no condition means ready.
+        endpoints = tuple(
+            (ep.get("hostname"), tuple(ep.get("addresses") or ()))
+            for ep in eps.get("endpoints") or ()
+            if (ep.get("conditions") or {}).get("ready") is not False
+        )
+        return ns, svc, family, endpoints
+
+    def names(self):
+        """The addresses of headless Services and their endpoints' hostnames."""
+        found = {}
+        for ns, svc, family, endpoints in self.state.values():
+            fqdn = f"{svc}.{ns}.svc.{self.args.cluster_domain}".lower()
+            for hostname, addresses in endpoints:
+                valid = {v for v in (valid_address(a, family) for a in addresses) if v}
+                names = [fqdn] + ([f"{hostname}.{fqdn}".lower()] if hostname else [])
+                for name in names:
+                    found.setdefault(name, {}).setdefault(family, set()).update(valid)
+        return {
+            name: {
+                "ttl": self.args.ttl,
+                **{f: sorted(a)[:MAX_RECORDS] for f, a in records.items() if a},
+            }
+            for name, records in found.items()
+            if valid_name(name)
+        }
+
+
+class NamespaceWatcher(Watcher):
+    """Watches the namespaces, whose names get empty answers."""
+
+    path = "/api/v1/namespaces"
+
+    def selector(self, listing):
+        return {}
+
+    def render(self, ns):
+        """<namespace>.svc.<domain> of a namespace, or None."""
+        name = (ns.get("metadata") or {}).get("name")
+        fqdn = f"{name}.svc.{self.args.cluster_domain}".lower()
+        return fqdn if name and valid_name(fqdn) else None
+
+    def run(self):
+        try:
+            super().run()
+        except Forbidden as e:
+            logger.warning(
+                "%s; namespace names come only from Services until the watcher "
+                "restarts with a ClusterRole that allows listing and watching "
+                "namespaces",
+                e,
+            )
+            with self.lock:
+                self.parent.namespaces = None
+                self._changed()
+
+    def _get(self, params):
+        try:
+            return super()._get(params)
+        except ApiError as e:
+            if e.status == 403:
+                raise Forbidden(e) from e
+            raise
 
 
 def parse_args(argv=None):
