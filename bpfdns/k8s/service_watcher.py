@@ -111,6 +111,20 @@ class Watcher:
         ns, name = md.get("namespace"), md.get("name")
         if not ns or not name or ns in self.exclude:
             return None
+        fqdn = f"{name}.{ns}.svc.{self.args.cluster_domain}".lower()
+        if not valid_name(fqdn):
+            logger.warning("skipping %s: bad name", fqdn)
+            return None
+        records = self.records(ns, name, spec)
+        # A zone lists every Service, so that none gets NXDOMAIN; those without
+        # records get empty answers.
+        if records is None and not self.args.zone:
+            return None
+        entry = {"ttl": self.args.ttl, **(records or {})}
+        return md.get("creationTimestamp") or "", fqdn, entry
+
+    def records(self, ns, name, spec):
+        """The A and AAAA records of a Service's cluster IPs, or None."""
         if spec.get("type") == "ExternalName":
             return None
         ips = spec.get("clusterIPs") or [spec.get("clusterIP")]
@@ -125,14 +139,10 @@ class Watcher:
         for addr in addrs:
             family = "A" if addr.version == 4 else "AAAA"
             records.setdefault(family, []).append(str(addr))
-        if not records:
+        if records and max(map(len, records.values())) > MAX_RECORDS:
+            logger.warning("skipping %s/%s: too many addresses", ns, name)
             return None
-        fqdn = f"{name}.{ns}.svc.{self.args.cluster_domain}".lower()
-        if max(map(len, records.values())) > MAX_RECORDS or not valid_name(fqdn):
-            logger.warning("skipping %s: bad name or too many addresses", fqdn)
-            return None
-        entry = {"ttl": self.args.ttl, **records}
-        return md.get("creationTimestamp") or "", fqdn, entry
+        return records or None
 
     def run(self):
         while not self.stop.is_set():
@@ -211,7 +221,8 @@ class Watcher:
     def _watch(self):
         params = {"watch": 1, "allowWatchBookmarks": "true"}
         params["timeoutSeconds"] = random.randint(*self.watch_timeout)
-        if self.streaming:
+        # A zone needs headless and ExternalName Services too.
+        if self.streaming and not self.args.zone:
             params["fieldSelector"] = FIELD_SELECTOR
         if self.rv is None:
             params.update(sendInitialEvents="true", resourceVersionMatch="NotOlderThan")
@@ -329,18 +340,37 @@ class Watcher:
             raise SystemExit(f"service_watcher: {e}") from e
 
     def _flush(self, now):
-        services = sorted(self.state.values(), key=lambda value: value[:2])
-        dropped = len(services) - self.args.max_names
-        if dropped > 0 and now - self.cap_logged >= 60:
-            logger.warning("leaving the %d newest Services to cluster DNS", dropped)
-            self.cap_logged = now
-        names = {fqdn: entry for _, fqdn, entry in services[: self.args.max_names]}
+        names = self._names(now)
         data = json.dumps(names, sort_keys=True).encode()
         if data != self.written:
             write_atomic(self.args.json_file_path, data)
             self.written = data
             logger.info("wrote %d names", len(names))
         self.pending = None
+
+    def _names(self, now):
+        """The oldest Services that fit, and in a zone the zone's own names."""
+        services = sorted(self.state.values(), key=lambda value: value[:2])
+        if self.args.zone:
+            domain = self.args.cluster_domain
+            names = {fqdn: entry for _, fqdn, entry in services}
+            # <ns>.svc.<domain> and the zone, svc.<domain>, get empty answers.
+            names.update({fqdn.split(".", 1)[1]: {} for fqdn in list(names)})
+            names.update({f"svc.{domain}": {"zone": True}})
+            if len(names) <= self.args.max_names:
+                return names
+            self._log_cap(now, "too many names for a zone; leaving misses to DNS")
+            # Without a zone, names without records go to cluster DNS too.
+            services = [s for s in services if {"A", "AAAA"} & set(s[2])]
+        dropped = len(services) - self.args.max_names
+        if dropped > 0:
+            self._log_cap(now, f"leaving the {dropped} newest Services to cluster DNS")
+        return {fqdn: entry for _, fqdn, entry in services[: self.args.max_names]}
+
+    def _log_cap(self, now, message):
+        if now - self.cap_logged >= 60:
+            logger.warning(message)
+            self.cap_logged = now
 
 
 def parse_args(argv=None):
@@ -359,7 +389,14 @@ def parse_args(argv=None):
     p.add_argument("--ttl", type=int, default=5)
     p.add_argument("--max_names", type=int, default=10000, help="oldest kept")
     p.add_argument("--exclude_namespaces", default="", help="comma-separated")
+    p.add_argument(
+        "--zone",
+        action="store_true",
+        help="answer svc.<cluster domain>: NXDOMAIN for unlisted names in it",
+    )
     args = p.parse_args(argv)
+    if args.zone and args.exclude_namespaces:
+        p.error("--zone answers every namespace, so it excludes --exclude_namespaces")
     if args.cluster_domain == "auto":
         args.cluster_domain = cluster_domain(args.resolv_conf) or ""
         if not args.cluster_domain:
