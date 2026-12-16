@@ -357,7 +357,8 @@ class DnsBpfTest : public ::testing::Test {
       const std::string& domain,
       const std::vector<uint32_t>& aRecords,
       const std::vector<std::array<uint8_t, 16>>& aaaaRecords,
-      uint32_t ttl = kDnsTTL) {
+      uint32_t ttl = kDnsTTL,
+      uint32_t flags = 0) {
     auto dnsName = encodeDnsName(domain);
     char key[kMaxSupportedFqdnLen] = {0};
     memcpy(key, dnsName.data(), dnsName.size());
@@ -366,6 +367,7 @@ class DnsBpfTest : public ::testing::Test {
     value.a_count = static_cast<__u32>(aRecords.size());
     value.aaaa_count = static_cast<__u32>(aaaaRecords.size());
     value.ttl = ttl;
+    value.flags = flags;
     for (size_t i = 0; i < aRecords.size() && i < MAX_RECORDS; i++) {
       value.a_records[i] = aRecords[i];
     }
@@ -1244,6 +1246,27 @@ TEST_F(DnsBpfTest, PassThrough_NotInZone) {
   }
 }
 
+TEST_F(DnsBpfTest, PassThrough_PassNameInZone) {
+  setZone("example.internal");
+  addDnsRecord("ext.example.internal", {}, {}, kDnsTTL, DNS_RECORD_PASS);
+  for (const uint16_t type :
+       {kDnsQueryTypeA, kDnsQueryTypeAAAA, kDnsQueryTypeMX}) {
+    SCOPED_TRACE(type);
+    const auto pkt = buildDnsQueryPacket("ext.example.internal", type);
+    const auto result = runProgram(pkt);
+    EXPECT_EQ(result.retval, XDP_PASS);
+    EXPECT_EQ(result.data_out, pkt);
+  }
+  // Other names in the zone, including names under it, still get NXDOMAIN.
+  for (const std::string name :
+       {"ftp.example.internal", "www.ext.example.internal"}) {
+    SCOPED_TRACE(name);
+    const auto result = runProgram(buildDnsQueryPacket(name, kDnsQueryTypeA));
+    ASSERT_EQ(result.retval, XDP_TX);
+    EXPECT_EQ(readU16(result.data_out, kDnsOff + 2) & 0xf, kDnsRcodeNxDomain);
+  }
+}
+
 TEST_F(DnsBpfTest, PassThrough_ZoneAfterExpiry) {
   setZone("example.internal", monotonicNs() - kNsPerSec);
   const auto pkt = buildDnsQueryPacket("ftp.example.internal", kDnsQueryTypeA);
@@ -1706,4 +1729,13 @@ TEST_F(DnsRrsetTest, Response_NoDataForOtherTypesInZone) {
   EXPECT_EQ(
       std::accumulate(perCpu.begin(), perCpu.end(), uint64_t{0}),
       tcSkel_ ? 2u : 1u);
+}
+
+TEST_F(DnsRrsetTest, Response_NxDomain_UnlistedSrvNameInZone) {
+  setZone("example.internal");
+  const std::string name = "_http._tcp.www.example.internal";
+  const auto result = runProgram(buildDnsQueryPacket(name, kDnsTypeSrv));
+  ASSERT_EQ(result.retval, XDP_TX);
+  EXPECT_EQ(readU16(result.data_out, kDnsOff + 2) & 0xf, kDnsRcodeNxDomain);
+  EXPECT_EQ(readU16(result.data_out, kDnsOff + 6), 0);
 }

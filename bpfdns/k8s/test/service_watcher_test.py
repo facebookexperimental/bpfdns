@@ -651,7 +651,91 @@ class ZoneTest(unittest.TestCase):
             names, {"web.a.svc.cluster.local": {"A": ["10.96.0.10"], "ttl": 5}}
         )
 
+    def test_too_many_rrsets_drop_the_zone(self):
+        web = svc("a", "web")
+        web["spec"]["ports"] = [{"name": "http", "port": 80}]
+        ext = svc("a", "ext", None, "ExternalName")
+        ext["spec"]["externalName"] = "web.a.svc.cluster.local"
+        out = svc("a", "out", None, "ExternalName")
+        out["spec"]["externalName"] = "db.example.com"
+        # One rrset for the SRV name, and two for the CNAME: for every type, and
+        # for A with the target's address; none for the pass name
+        names = self.names(web, ext, out, flags=["--max_rrsets=3"])
+        self.assertEqual(names["svc.cluster.local"], {"zone": True})
+        names = self.names(web, ext, out, flags=["--max_rrsets=2"])
+        self.assertEqual(
+            names, {"web.a.svc.cluster.local": {"A": ["10.96.0.10"], "ttl": 5}}
+        )
+
+    def test_external_name_targets(self):
+        suffix = "ns.svc.cluster.local"
+        cases = {
+            # The loader adds web's address after the CNAME, and db has none.
+            "to-web": (f"Web.{suffix}.", {"CNAME": f"web.{suffix}", "ttl": 5}),
+            "to-db": (f"db.{suffix}", {"CNAME": f"db.{suffix}", "ttl": 5}),
+            "to-out": ("db.example.com", {"pass": True}),
+            "to-gone": (f"gone.{suffix}", {"pass": True}),
+            "to-to-web": (f"to-web.{suffix}", {"pass": True}),
+            "to-to-out": (f"to-out.{suffix}", {"pass": True}),
+        }
+        services = [svc("ns", "web"), svc("ns", "db", ["None"])]
+        for name, (target, _) in cases.items():
+            ext = svc("ns", name, None, "ExternalName")
+            ext["spec"].update(externalName=target, ports=[{"name": "pg", "port": 1}])
+            services.append(ext)
+        names = self.names(*services)
+        for name, (_, entry) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(names[f"{name}.{suffix}"], entry)
+        self.assertEqual([name for name in names if name.startswith("_")], [])
+
     def test_exclude_namespaces_refused(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertRaises(SystemExit, self.watcher, "--exclude_namespaces=a")
         self.assertIn("--exclude_namespaces", err.getvalue())
+
+
+class ZoneRecordsTest(unittest.TestCase):
+    def render(self, service):
+        args = parse_args("--cluster_domain=cluster.local", "--zone")
+        return sw.Watcher(args).render(service)[1:]
+
+    def test_srv_of_named_ports(self):
+        web = svc("ns", "web")
+        web["spec"]["ports"] = [
+            {"name": "http", "port": 80, "protocol": "TCP"},
+            {"name": "dns", "port": 53, "protocol": "UDP"},
+            {"port": 8080},
+        ]
+        fqdn = "web.ns.svc.cluster.local"
+
+        def srv(port):
+            record = {"priority": 0, "weight": 100, "port": port, "target": fqdn}
+            return {"ttl": 5, "SRV": [record]}
+
+        self.assertEqual(
+            self.render(web),
+            (
+                fqdn,
+                {"A": ["10.96.0.10"], "ttl": 5},
+                {f"_http._tcp.{fqdn}": srv(80), f"_dns._udp.{fqdn}": srv(53)},
+            ),
+        )
+
+    def test_external_name_cname(self):
+        ext = svc("ns", "ext", None, "ExternalName")
+        ext["spec"].update(externalName="DB.Example.com.", ports=[{"name": "x"}])
+        self.assertEqual(
+            self.render(ext),
+            ("ext.ns.svc.cluster.local", {"CNAME": "db.example.com", "ttl": 5}, {}),
+        )
+
+    def test_srv_names_only_in_zone(self):
+        web = svc("ns", "web")
+        web["spec"]["ports"] = [{"name": "http", "port": 80}]
+        w = sw.Watcher(parse_args("--cluster_domain=cluster.local", "--zone"))
+        w.state[("ns", "web")] = w.render(web)
+        self.assertIn("_http._tcp.web.ns.svc.cluster.local", w._names(0.0))
+        w = sw.Watcher(parse_args("--cluster_domain=cluster.local"))
+        w.state[("ns", "web")] = w.render(web)
+        self.assertEqual(w._names(0.0), expected("web"))

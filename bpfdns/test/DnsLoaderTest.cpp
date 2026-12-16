@@ -1058,3 +1058,33 @@ TEST_F(DnsLoaderTest, Load_MoreRrsetsThanCapacity_KeepsCurrentMaps) {
       "_x._tcp.a.test":{"SRV":[{"priority":0,"weight":0,"port":1,"target":"a.test"}]},
       "ext.test":{"CNAME":"a.test"}})"));
 }
+
+TEST_F(DnsLoaderTest, Load_Pass_FlagsNameWithoutRecords) {
+  // A ttl may go with pass, though no answer uses it.
+  ASSERT_FALSE(loadWithRrsets(R"({
+      "ext.ns.svc.cluster.local":{"pass":true,"ttl":30},
+      "web.ns.svc.cluster.local":{"pass":false,"A":["10.96.0.10"]}})"));
+  dns_record expected{};
+  expected.ttl = 30;
+  expected.flags = DNS_RECORD_PASS;
+  ASSERT_EQ(entries.size(), 2);
+  const auto& ext = entries.at(nameKey("ext.ns.svc.cluster.local"));
+  EXPECT_EQ(memcmp(&ext, &expected, sizeof(expected)), 0);
+  EXPECT_EQ(entries.at(nameKey("web.ns.svc.cluster.local")).flags, 0);
+  EXPECT_TRUE(rrsets.empty());
+}
+
+TEST_F(DnsLoaderTest, Load_Pass_Invalid) {
+  for (
+      const auto& invalid : std::vector<std::string>{
+          R"({"ext.test":{"pass":1}})",
+          R"({"ext.test":{"pass":true,"A":["192.0.2.1"]}})",
+          R"({"ext.test":{"pass":true,"CNAME":"a.test"}})",
+          R"({"ext.test":{"pass":true,"SRV":[{"priority":0,"weight":0,"port":1,"target":"a.test"}]}})",
+          R"({"ext.test":{"pass":true,"zone":true}})"}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_TRUE(loadWithRrsets(invalid));
+    EXPECT_TRUE(entries.empty());
+    EXPECT_TRUE(rrsets.empty());
+  }
+}
