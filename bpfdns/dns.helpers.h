@@ -54,6 +54,7 @@
 #define DNS_RESPONSE_FLAG (1 << 15)
 #define DNS_OPCODE_MASK (0xf << 11)
 #define DNS_AUTHORITATIVE_FLAG (1 << 10)
+#define DNS_TRUNCATED_FLAG (1 << 9)
 #define DNS_RECURSION_DESIRED_FLAG (1 << 8)
 
 extern int bpf_dynptr_from_skb(
@@ -751,6 +752,100 @@ __attribute__((noinline)) int dns_redirect_query(
     return RESULT_DROP;
   update_redirect_stats(DNS_REDIRECT_STATS_REDIRECTED_KEY);
   return reroute ? RESULT_FORWARD : TC_ACT_UNSPEC;
+}
+
+static __always_inline bool ipv6_ext_hdr(__u8 nexthdr) {
+  return nexthdr == IPPROTO_HOPOPTS || nexthdr == IPPROTO_ROUTING ||
+      nexthdr == IPPROTO_FRAGMENT || nexthdr == IPPROTO_DSTOPTS;
+}
+
+// Gives a reply from the target to a redirected query the address and port of
+// the query's server back. Neither the lease nor up applies: the queries were
+// redirected while they did.
+static __always_inline int process_reply(struct __sk_buff* ctx, __u32 l3_len) {
+  void* data = (void*)(long)ctx->data;
+  void* data_end = (void*)(long)ctx->data_end;
+  const bool v6 = l3_len == sizeof(struct ipv6hdr);
+  struct iphdr* iph = data + net_off;
+  struct ipv6hdr* ip6h = data + net_off;
+  if (data + net_off + l3_len > data_end)
+    return TC_ACT_UNSPEC;
+  __u32 zero = 0;
+  struct dns_redirect_config* config =
+      bpf_map_lookup_elem(&dns_redirect, &zero);
+  if (!config)
+    return TC_ACT_UNSPEC;
+  const struct dns_redirect_target* target = &config->targets[v6];
+  const __be16 port = target->port;
+  struct in6_addr addrs[2] = {}; // target, client
+  if (v6) {
+    addrs[0] = ip6h->saddr;
+    addrs[1] = ip6h->daddr;
+  } else {
+    addrs[0].s6_addr32[2] = addrs[1].s6_addr32[2] = bpf_htonl(0xffff);
+    addrs[0].s6_addr32[3] = iph->saddr;
+    addrs[1].s6_addr32[3] = iph->daddr;
+  }
+  struct in6_addr from;
+  __builtin_memcpy(&from, target->addr, sizeof(from));
+  if (!port || !same_addr(&addrs[0], &from))
+    return TC_ACT_UNSPEC;
+  if (v6) {
+    if (ip6h->nexthdr != IPPROTO_UDP) {
+      if (ipv6_ext_hdr(ip6h->nexthdr))
+        update_redirect_stats(DNS_REDIRECT_STATS_FRAGMENTED_KEY);
+      return TC_ACT_UNSPEC;
+    }
+  } else if (iph->protocol != IPPROTO_UDP) {
+    return TC_ACT_UNSPEC;
+  } else if (iph->ihl != 5 || iph->frag_off & bpf_htons(IPV4_FRAG_MASK)) {
+    update_redirect_stats(DNS_REDIRECT_STATS_FRAGMENTED_KEY);
+    return TC_ACT_UNSPEC;
+  }
+
+  // Header-split NICs leave the DNS header out of the linear data.
+  const __u32 udp_off = net_off + l3_len;
+  struct {
+    struct udphdr udp;
+    __be16 trans_id;
+    __be16 flags;
+  } head;
+  if (bpf_skb_load_bytes(ctx, udp_off, &head, sizeof(head)) ||
+      head.udp.source != port || !(head.flags & bpf_htons(DNS_RESPONSE_FLAG)))
+    return TC_ACT_UNSPEC;
+  if (bpf_skb_pull_data(ctx, udp_off + sizeof(head.udp)))
+    return TC_ACT_UNSPEC;
+
+  struct dns_redirect_key key = {
+      .client_port = head.udp.dest, .trans_id = head.trans_id};
+  __builtin_memcpy(key.client, &addrs[1], sizeof(key.client));
+  struct dns_redirect_flow* flow =
+      bpf_map_lookup_elem(&dns_redirect_flows, &key);
+  if (!flow ||
+      (__s64)(bpf_ktime_get_ns() - flow->created_ns) >=
+          REDIRECT_FLOW_MAX_AGE_NS) {
+    if (flow)
+      bpf_map_delete_elem(&dns_redirect_flows, &key);
+    update_redirect_stats(DNS_REDIRECT_STATS_UNMATCHED_KEY);
+    return TC_ACT_UNSPEC;
+  }
+  struct in6_addr server;
+  __builtin_memcpy(&server, flow->server, sizeof(server));
+  if (__sync_fetch_and_sub(&flow->outstanding, 1) <= 1)
+    bpf_map_delete_elem(&dns_redirect_flows, &key);
+
+  const __u32 check_off = udp_off + offsetof(struct udphdr, check);
+  // Both IP headers end with the source and destination addresses.
+  const __u32 saddr_off = udp_off - (v6 ? 32 : 8);
+  const __u32 sport_off = udp_off + offsetof(struct udphdr, source);
+  if (rewrite_addr(ctx, check_off, saddr_off, &addrs[0], &server, v6) ||
+      rewrite_port(
+          ctx, check_off, sport_off, port, bpf_htons(53), !head.udp.check))
+    return TC_ACT_SHOT;
+  update_redirect_stats(DNS_REDIRECT_STATS_RESTORED_KEY);
+  if (head.flags & bpf_htons(DNS_TRUNCATED_FLAG))
+    update_redirect_stats(DNS_REDIRECT_STATS_TRUNCATED_KEY);
+  return TC_ACT_UNSPEC;
 }
 #endif
 

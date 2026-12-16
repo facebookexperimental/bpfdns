@@ -43,6 +43,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1019,6 +1020,14 @@ std::optional<AttachedProgram> attachProgram(
   }
   // Holds flows only when a redirect is configured.
   bpf_map__set_max_entries(skel->maps.dns_redirect_flows, 1);
+  bpf_program* prog = nullptr;
+  if constexpr (std::is_same_v<Skel, dns_tc_bpf>) {
+    prog = skel->progs.tcx_dns;
+    // Restores replies only when a redirect is configured.
+    bpf_program__set_autoload(skel->progs.tcx_dns_reply, false);
+  } else {
+    prog = skel->progs.dns_xdp;
+  }
   if (FLAGS_pin_maps) {
     const auto maybeErr = pinMaps(skel->maps.dns_map, skel->maps.dns_stats);
     if (maybeErr) {
@@ -1064,14 +1073,11 @@ std::optional<AttachedProgram> attachProgram(
     std::cerr << "Failed to attach BPF program: " << errBuf.data() << "\n";
     return std::nullopt;
   }
-  // Each object has a single program.
-  const int prog_fd =
-      bpf_program__fd(bpf_object__next_program(skel->obj, nullptr));
   return AttachedProgram{
       std::move(skel),
       {link, bpf_link__destroy},
       maps,
-      prog_fd,
+      bpf_program__fd(prog),
   };
 }
 

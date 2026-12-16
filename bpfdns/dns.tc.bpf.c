@@ -46,4 +46,17 @@ int tcx_dns(struct __sk_buff* ctx) {
   return res;
 }
 
+SEC("tcx/ingress")
+int tcx_dns_reply(struct __sk_buff* ctx) {
+  void* data_end = (void*)(long)ctx->data_end;
+  struct ethhdr* eth = (void*)(long)ctx->data;
+  if (eth + 1 > data_end)
+    return TC_ACT_UNSPEC;
+  if (eth->h_proto == bpf_htons(ETH_P_IPV6))
+    return process_reply(ctx, sizeof(struct ipv6hdr));
+  if (eth->h_proto == bpf_htons(ETH_P_IP))
+    return process_reply(ctx, sizeof(struct iphdr));
+  return TC_ACT_UNSPEC;
+}
+
 char _license[] SEC("license") = "GPL";
