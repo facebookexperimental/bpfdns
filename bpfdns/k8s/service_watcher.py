@@ -16,6 +16,7 @@ import os
 import pathlib
 import queue
 import random
+import re
 import signal
 import socket
 import ssl
@@ -477,9 +478,7 @@ class Watcher:
             for *_, srv in services:
                 names.update(srv)
             # A slice can briefly outlive its Service.
-            for fqdn, entry in self.slices.names().items():
-                if fqdn in listed or fqdn.split(".", 1)[1] in listed:
-                    names[fqdn] = entry
+            names.update(self.slices.names(listed))
             # Stub resolvers do not follow a CNAME, so cluster DNS answers for
             # those whose target the loader cannot follow with its records.
             for name, entry in names.items():
@@ -516,8 +515,9 @@ class SliceWatcher(Watcher):
         return {"labelSelector": HEADLESS_LABEL}
 
     def render(self, eps):
-        """(namespace, Service, family, ((hostname, addresses), ...)) of the
-        ready endpoints of an EndpointSlice, or None."""
+        """(namespace, Service, family, endpoints, ports) of an EndpointSlice:
+        the (hostname, addresses) of its ready endpoints and the (name,
+        protocol, port) of its named ports; or None."""
         md = eps.get("metadata") or {}
         ns = md.get("namespace")
         svc = (md.get("labels") or {}).get("kubernetes.io/service-name")
@@ -531,26 +531,47 @@ class SliceWatcher(Watcher):
             for ep in eps.get("endpoints") or ()
             if (ep.get("conditions") or {}).get("ready") is not False
         )
-        return ns, svc, family, endpoints
+        ports = tuple(
+            (port["name"], str(port.get("protocol") or "TCP").lower(), port["port"])
+            for port in eps.get("ports") or ()
+            if port.get("name") and isinstance(port.get("port"), int)
+        )
+        return ns, svc, family, endpoints, ports
 
-    def names(self):
-        """The addresses of headless Services and their endpoints' hostnames."""
-        found = {}
-        for ns, svc, family, endpoints in self.state.values():
+    def names(self, listed):
+        """The names of listed headless Services: theirs, with their ready
+        endpoints' addresses; one per endpoint, named after its hostname or,
+        as CoreDNS names it, its address with dashes and a 0 after a final
+        dash; and SRV names of their named ports, pointing to the endpoints'
+        names."""
+        found, srv = {}, {}
+        for ns, svc, family, endpoints, ports in self.state.values():
             fqdn = f"{svc}.{ns}.svc.{self.args.cluster_domain}".lower()
+            if fqdn not in listed:
+                continue
             for hostname, addresses in endpoints:
-                valid = {v for v in (valid_address(a, family) for a in addresses) if v}
-                names = [fqdn] + ([f"{hostname}.{fqdn}".lower()] if hostname else [])
-                for name in names:
+                valid = sorted(
+                    filter(None, (valid_address(a, family) for a in addresses))
+                )
+                dashed = re.sub("[.:]", "-", valid[0]) if valid else ""
+                label = hostname or re.sub("-$", "-0", dashed)
+                host = f"{label}.{fqdn}".lower()
+                for name in [fqdn] + [host] * bool(label):
                     found.setdefault(name, {}).setdefault(family, set()).update(valid)
-        return {
+                for name, proto, port in ports if label else ():
+                    srv.setdefault(f"_{name}._{proto}.{fqdn}", set()).add((host, port))
+        names = {
             name: {
                 "ttl": self.args.ttl,
                 **{f: sorted(a)[:MAX_RECORDS] for f, a in records.items() if a},
             }
             for name, records in found.items()
-            if valid_name(name)
         }
+        for owner, targets in srv.items():
+            records = srv_records(owner, sorted(targets))
+            if records:
+                names[owner] = {"ttl": self.args.ttl, "SRV": records}
+        return {name: entry for name, entry in names.items() if valid_name(name)}
 
 
 class NamespaceWatcher(Watcher):
