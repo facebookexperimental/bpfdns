@@ -39,6 +39,8 @@
 #define RESULT_SKIP TC_ACT_UNSPEC
 #define RESULT_DROP TC_ACT_SHOT
 #define RESULT_REPLY TC_ACT_REDIRECT
+// Send the packet along the route to its new destination.
+#define RESULT_FORWARD (TC_ACT_VALUE_MAX + 1)
 #endif
 
 // Off by default: any sender could fill the shared trace buffer with malformed
@@ -167,35 +169,40 @@ struct dns_name {
   __u8 bytes[MAX_SUPPORTED_FQDN_LEN];
 };
 
-// Whether a lowercase query name ends with the zone of dns_config at a label
-// boundary. Its loops would multiply the states that the verifier walks if it
-// were inlined, so it is a global function, which the verifier checks once.
-__attribute__((noinline)) int dns_in_zone(
+// Whether a lowercase name ends with a lowercase suffix at a label boundary.
+// Its loops would multiply the states that the verifier walks if it were
+// inlined, so it is a global function, which the verifier checks once.
+__attribute__((noinline)) int dns_name_under(
     const struct dns_name* name,
-    __u32 name_len) {
-  __u32 zero = 0;
-  struct dns_config* config = bpf_map_lookup_elem(&dns_config, &zero);
-  if (!name || !config)
+    __u32 name_len,
+    const struct dns_name* suffix,
+    __u32 suffix_len) {
+  if (!name || !suffix || !suffix_len || suffix_len > name_len)
     return 0;
-  const __u32 zone_len = config->zone_len;
-  if (!zone_len || zone_len > name_len)
-    return 0;
-  const __u32 zone_off = name_len - zone_len;
+  const __u32 suffix_off = name_len - suffix_len;
   __u32 off = 0;
-  for (int i = 0; i < MAX_LABELS && off < zone_off; i++)
+  for (int i = 0; i < MAX_LABELS && off < suffix_off; i++)
     off += name->bytes[off & (MAX_SUPPORTED_FQDN_LEN - 1)] + 1;
-  if (off != zone_off)
+  if (off != suffix_off)
     return 0;
-  for (__u32 i = 0; i < MAX_SUPPORTED_FQDN_LEN && i < zone_len; i++) {
-    if (name->bytes[(zone_off + i) & (MAX_SUPPORTED_FQDN_LEN - 1)] !=
-        config->zone[i])
+  for (__u32 i = 0; i < MAX_SUPPORTED_FQDN_LEN && i < suffix_len; i++) {
+    if (name->bytes[(suffix_off + i) & (MAX_SUPPORTED_FQDN_LEN - 1)] !=
+        suffix->bytes[i])
       return 0;
   }
   return 1;
 }
 
+// Whether a lowercase query name is under the zone of dns_config
 static __always_inline bool in_zone(const __u8* name, __u32 name_len) {
-  return dns_in_zone((const struct dns_name*)name, name_len);
+  __u32 zero = 0;
+  struct dns_config* config = bpf_map_lookup_elem(&dns_config, &zero);
+  return config &&
+      dns_name_under(
+             (const struct dns_name*)name,
+             name_len,
+             (const struct dns_name*)config->zone,
+             config->zone_len);
 }
 
 static __always_inline __u32 get_dns_name_len(void* ctx, __u32 dname_off) {
@@ -598,6 +605,155 @@ static __always_inline int write_response_packet(
   return RESULT_REPLY;
 }
 
+#ifdef __XDP__
+static __always_inline bool redirect_configured(void) {
+  return false;
+}
+
+static __always_inline int
+dns_redirect_query(void* ctx, const void* n, __u32 nl, __u32 l3, __u16 id) {
+  return RESULT_SKIP;
+}
+#else
+static __always_inline bool redirect_configured(void) {
+  __u32 zero = 0;
+  struct dns_redirect_config* config =
+      bpf_map_lookup_elem(&dns_redirect, &zero);
+  return config && config->suffix_len;
+}
+
+// The source and destination addresses, IPv4 ones as IPv4-mapped IPv6
+static __always_inline int
+load_addrs(struct __sk_buff* ctx, bool v6, struct in6_addr addrs[2]) {
+  if (v6) {
+    const __u32 off = net_off + offsetof(struct ipv6hdr, saddr);
+    return bpf_skb_load_bytes(ctx, off, addrs, 2 * sizeof(*addrs));
+  }
+  const __u32 off = net_off + offsetof(struct iphdr, saddr);
+  addrs[0].s6_addr32[2] = addrs[1].s6_addr32[2] = bpf_htonl(0xffff);
+  return bpf_skb_load_bytes(ctx, off, &addrs[0].s6_addr32[3], 4) ||
+      bpf_skb_load_bytes(ctx, off + 4, &addrs[1].s6_addr32[3], 4);
+}
+
+static __always_inline bool same_addr(
+    const struct in6_addr* a,
+    const struct in6_addr* b) {
+  return a->s6_addr32[0] == b->s6_addr32[0] &&
+      a->s6_addr32[1] == b->s6_addr32[1] &&
+      a->s6_addr32[2] == b->s6_addr32[2] && a->s6_addr32[3] == b->s6_addr32[3];
+}
+
+// The rewrites keep the checksums and skb->csum right for every ip_summed.
+// MARK_MANGLED_0 keeps a UDP checksum of 0, which means none, at 0.
+static __always_inline int rewrite_addr(
+    struct __sk_buff* ctx,
+    __u32 check_off,
+    __u32 off,
+    struct in6_addr* from,
+    struct in6_addr* to,
+    bool v6) {
+  const __u64 flags = BPF_F_PSEUDO_HDR | BPF_F_MARK_MANGLED_0;
+  if (!v6) {
+    const __u32 ip_check_off = net_off + offsetof(struct iphdr, check);
+    const __be32 from4 = from->s6_addr32[3];
+    const __be32 to4 = to->s6_addr32[3];
+    return bpf_l3_csum_replace(ctx, ip_check_off, from4, to4, 4) ||
+        bpf_l4_csum_replace(ctx, check_off, from4, to4, flags | 4) ||
+        bpf_skb_store_bytes(ctx, off, &to4, 4, 0);
+  }
+  // Without BPF_F_IPV6, which older kernels reject, the update also takes the
+  // address change out of skb->csum, and the store puts it back.
+  const __s64 diff = bpf_csum_diff(from->s6_addr32, 16, to->s6_addr32, 16, 0);
+  return diff < 0 || bpf_l4_csum_replace(ctx, check_off, 0, diff, flags) ||
+      bpf_skb_store_bytes(ctx, off, to, 16, BPF_F_RECOMPUTE_CSUM);
+}
+
+static __always_inline int rewrite_port(
+    struct __sk_buff* ctx,
+    __u32 check_off,
+    __u32 off,
+    __be16 from,
+    __be16 to,
+    bool no_check) {
+  const __u64 flags = BPF_F_INVALIDATE_HASH;
+  if (no_check)
+    return bpf_skb_store_bytes(ctx, off, &to, 2, flags | BPF_F_RECOMPUTE_CSUM);
+  return bpf_l4_csum_replace(
+             ctx, check_off, from, to, BPF_F_MARK_MANGLED_0 | 2) ||
+      bpf_skb_store_bytes(ctx, off, &to, 2, flags);
+}
+
+// Sends a query for a lowercase name under the suffix of dns_redirect to the
+// target of its address family, and records its server for the reply. A global
+// function, so that the verifier checks it once.
+__attribute__((noinline)) int dns_redirect_query(
+    struct __sk_buff* ctx,
+    const struct dns_name* name,
+    __u32 name_len,
+    __u32 l3_len,
+    __u16 trans_id) {
+  __u32 zero = 0;
+  struct dns_redirect_config* config =
+      bpf_map_lookup_elem(&dns_redirect, &zero);
+  if (!config)
+    return RESULT_SKIP;
+  const bool v6 = l3_len == sizeof(struct ipv6hdr);
+  const struct dns_redirect_target* target = &config->targets[v6];
+  const __be16 port = target->port;
+  const __u64 now = bpf_ktime_get_ns();
+  if (!port || target->up != 1 ||
+      (config->expires_ns && now > config->expires_ns))
+    return RESULT_SKIP;
+  const struct dns_name* suffix = (const struct dns_name*)config->suffix;
+  if (!dns_name_under(name, name_len, suffix, config->suffix_len))
+    return RESULT_SKIP;
+  struct in6_addr to;
+  __builtin_memcpy(&to, target->addr, sizeof(to));
+  const bool reroute = config->reroute;
+
+  const __u32 udp_off = net_off + l3_len;
+  const __u32 check_off = udp_off + offsetof(struct udphdr, check);
+  struct in6_addr addrs[2] = {}; // client, server
+  struct udphdr udp;
+  if (load_addrs(ctx, v6, addrs) ||
+      bpf_skb_load_bytes(ctx, udp_off, &udp, sizeof(udp)))
+    return RESULT_SKIP;
+  // The target's own queries, and queries already sent to it
+  if (same_addr(&addrs[0], &to) ||
+      (port == bpf_htons(53) && same_addr(&addrs[1], &to)))
+    return RESULT_SKIP;
+  // So that no write below fails on a shared head
+  if (bpf_skb_pull_data(ctx, udp_off + sizeof(udp)))
+    return RESULT_SKIP;
+
+  struct dns_redirect_key key = {
+      .client_port = udp.source, .trans_id = trans_id};
+  __builtin_memcpy(key.client, &addrs[0], sizeof(key.client));
+  struct dns_redirect_flow* flow =
+      bpf_map_lookup_elem(&dns_redirect_flows, &key);
+  // Signed, as another CPU can refresh created_ns after now was read
+  if (flow && (__s64)(now - flow->created_ns) < REDIRECT_FLOW_MAX_AGE_NS) {
+    __builtin_memcpy(flow->server, &addrs[1], sizeof(flow->server));
+    flow->created_ns = now;
+    __sync_fetch_and_add(&flow->outstanding, 1);
+  } else {
+    struct dns_redirect_flow new_flow = {.created_ns = now, .outstanding = 1};
+    __builtin_memcpy(new_flow.server, &addrs[1], sizeof(new_flow.server));
+    if (bpf_map_update_elem(&dns_redirect_flows, &key, &new_flow, BPF_ANY))
+      return RESULT_SKIP;
+  }
+
+  // Both IP headers end with the destination address.
+  const __u32 daddr_off = udp_off - (v6 ? 16 : 4);
+  const __u32 dport_off = udp_off + offsetof(struct udphdr, dest);
+  if (rewrite_addr(ctx, check_off, daddr_off, &addrs[1], &to, v6) ||
+      rewrite_port(ctx, check_off, dport_off, udp.dest, port, !udp.check))
+    return RESULT_DROP;
+  update_redirect_stats(DNS_REDIRECT_STATS_REDIRECTED_KEY);
+  return reroute ? RESULT_FORWARD : TC_ACT_UNSPEC;
+}
+#endif
+
 // l3_len is the IPv4 or IPv6 header length, a constant at each call site.
 static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   const __u32 trans_off = net_off + l3_len;
@@ -635,7 +791,9 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
 
   if (!is_dns_packet(uh))
     return RESULT_SKIP;
-  if (answers_expired())
+  // Queries are redirected even while the names are stale.
+  const bool answering = !answers_expired();
+  if (!answering && !redirect_configured())
     return RESULT_SKIP;
   if (server_filtered_out(iph, ip6h, l3_len))
     return RESULT_SKIP;
@@ -669,14 +827,16 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
   struct dns_record* record = bpf_map_lookup_elem(&dns_map, key);
   if (!is_standard_query(&dns_head, &query_info))
     return RESULT_SKIP;
-  if (record && record->flags & DNS_RECORD_PASS)
-    return RESULT_SKIP;
+  const struct dns_name* name = (const struct dns_name*)key;
+  const __u16 trans_id = dns_head.h.trans_id;
+  if (!answering || (record && record->flags & DNS_RECORD_PASS))
+    return dns_redirect_query(ctx, name, dname_len, l3_len, trans_id);
   const int edns_udp_size = read_edns_udp_size(
       &dptr,
       &dns_head,
       trans_off + sizeof(dns_head) + dname_len + sizeof(query_info));
   if (edns_udp_size < 0)
-    return RESULT_SKIP;
+    return dns_redirect_query(ctx, name, dname_len, l3_len, trans_id);
   const __u32 opt_len = edns_udp_size ? sizeof(struct dns_opt) : 0;
   const __u32 msg_size = edns_udp_size ? edns_udp_size : DNS_MAX_UDP_SIZE;
 
@@ -705,10 +865,10 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
       return RESULT_SKIP;
     // If none fit, an empty answer would deny that the records exist.
     if (!records_cnt && rrset->count)
-      return RESULT_SKIP;
+      return dns_redirect_query(ctx, name, dname_len, l3_len, trans_id);
     dns_tail_size += rrset_len;
   } else if (!in_zone((const __u8*)key, dname_len)) {
-    return RESULT_SKIP;
+    return dns_redirect_query(ctx, name, dname_len, l3_len, trans_id);
   } else if (!record) {
     rcode = DNS_RCODE_NXDOMAIN;
     stats_key = DNS_QUERY_STATS_NXDOMAIN_KEY;

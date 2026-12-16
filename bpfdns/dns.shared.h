@@ -59,3 +59,40 @@ struct dns_config {
   // queries for other names under it get NXDOMAIN
   __u8 zone[MAX_SUPPORTED_FQDN_LEN];
 };
+
+// Queries for names under suffix that bpfdns doesn't answer go to the target of
+// their address family instead of their server.
+#define MAX_REDIRECT_FLOWS 65536
+
+struct dns_redirect_target {
+  __u8 addr[16]; // IPv4 as IPv4-mapped IPv6 (::ffff:a.b.c.d)
+  __be16 port; // 0 for no target
+  __u8 up; // 0 while the target is down
+  __u8 padding[5];
+};
+
+struct dns_redirect_config {
+  // CLOCK_MONOTONIC time after which queries are no longer redirected; 0 never
+  // expires
+  __u64 expires_ns;
+  // Length of suffix, 0 for no redirect
+  __u32 suffix_len;
+  // Non-zero to send redirected queries along the route to the target
+  __u32 reroute;
+  __u8 suffix[MAX_SUPPORTED_FQDN_LEN]; // in lowercase wire format, zero-padded
+  struct dns_redirect_target targets[2]; // IPv4, IPv6
+};
+
+// A redirected query, IPv4 addresses as IPv4-mapped IPv6
+struct dns_redirect_key {
+  __u8 client[16];
+  __be16 client_port;
+  __be16 trans_id;
+};
+
+struct dns_redirect_flow {
+  __u8 server[16]; // the query's destination, on port 53
+  __u64 created_ns; // CLOCK_MONOTONIC time of the last query
+  __u32 outstanding; // queries without a reply
+  __u32 padding;
+};

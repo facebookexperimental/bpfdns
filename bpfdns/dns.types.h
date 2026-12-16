@@ -24,6 +24,15 @@
 #define DNS_QUERY_STATS_NXDOMAIN_KEY 2
 #define DNS_QUERY_STATS_OTHER_KEY 3
 
+#define DNS_REDIRECT_STATS_REDIRECTED_KEY 0
+#define DNS_REDIRECT_STATS_RESTORED_KEY 1
+#define DNS_REDIRECT_STATS_UNMATCHED_KEY 2
+#define DNS_REDIRECT_STATS_TRUNCATED_KEY 3
+#define DNS_REDIRECT_STATS_FRAGMENTED_KEY 4
+
+// Replies restore the server of a redirected query for this long after it.
+#define REDIRECT_FLOW_MAX_AGE_NS (10 * 1000000000LL)
+
 struct header {
   __u16 trans_id;
   __u16 flags;

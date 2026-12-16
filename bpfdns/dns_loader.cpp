@@ -1017,6 +1017,8 @@ std::optional<AttachedProgram> attachProgram(
     std::cerr << "Failed to open skeleton\n";
     return std::nullopt;
   }
+  // Holds flows only when a redirect is configured.
+  bpf_map__set_max_entries(skel->maps.dns_redirect_flows, 1);
   if (FLAGS_pin_maps) {
     const auto maybeErr = pinMaps(skel->maps.dns_map, skel->maps.dns_stats);
     if (maybeErr) {

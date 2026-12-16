@@ -74,8 +74,37 @@ struct {
   __uint(max_entries, 1);
 } dns_tail_buf SEC(".maps");
 
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __type(key, __u32);
+  __type(value, struct dns_redirect_config);
+  __uint(max_entries, 1);
+} dns_redirect SEC(".maps");
+
+// Queries and their replies run on different CPUs, so all share one LRU list.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_REDIRECT_FLOWS);
+  __type(key, struct dns_redirect_key);
+  __type(value, struct dns_redirect_flow);
+} dns_redirect_flows SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, __u64);
+  __uint(max_entries, 5);
+} dns_redirect_stats SEC(".maps");
+
 static __always_inline void update_stats(__u32 stats_key) {
   __u64* stats_value = bpf_map_lookup_elem(&dns_stats, &stats_key);
+  if (stats_value) {
+    __sync_fetch_and_add(stats_value, 1);
+  }
+}
+
+static __always_inline void update_redirect_stats(__u32 stats_key) {
+  __u64* stats_value = bpf_map_lookup_elem(&dns_redirect_stats, &stats_key);
   if (stats_value) {
     __sync_fetch_and_add(stats_value, 1);
   }

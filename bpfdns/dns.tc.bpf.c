@@ -41,6 +41,8 @@ int tcx_dns(struct __sk_buff* ctx) {
     return RESULT_SKIP;
   if (res == TC_ACT_REDIRECT)
     return bpf_redirect(ctx->ifindex, BPF_F_INGRESS);
+  if (res == RESULT_FORWARD)
+    return bpf_redirect_neigh(ctx->ifindex, NULL, 0, 0);
   return res;
 }
 
