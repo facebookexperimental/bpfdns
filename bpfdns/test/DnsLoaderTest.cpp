@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 
 #define main dns_loader_main_for_test
 #include "bpfdns/dns_loader.cpp" // @manual
@@ -31,6 +32,8 @@ struct LinkUpdate {
 // NOLINTBEGIN(facebook-avoid-non-const-global-variables)
 std::map<DnsKey, dns_record> entries;
 dns_config config{};
+// The number of entries when config was last written
+size_t entries_at_config_write = 0;
 int update_error = 0;
 int iterate_error = 0;
 int delete_error = 0;
@@ -48,6 +51,25 @@ DnsKey keyOf(const void* key) {
   memcpy(result.data(), key, result.size());
   return result;
 }
+
+// A name in wire format
+DnsKey nameKey(const std::string& name) {
+  DnsKey key{};
+  size_t off = 0;
+  std::istringstream labels(name);
+  for (std::string label; std::getline(labels, label, '.');) {
+    key[off++] = static_cast<uint8_t>(label.size());
+    std::copy(label.begin(), label.end(), key.begin() + off);
+    off += label.size();
+  }
+  return key;
+}
+
+// A name in wire format, without the padding of a key
+std::vector<uint8_t> wireName(const std::string& name) {
+  const auto key = nameKey(name);
+  return {key.begin(), key.begin() + name.size() + 2};
+}
 } // namespace
 
 extern "C" int __wrap_bpf_map_update_elem(
@@ -62,6 +84,7 @@ extern "C" int __wrap_bpf_map_update_elem(
   }
   if (fd == kConfigFd) {
     config = *static_cast<const dns_config*>(value);
+    entries_at_config_write = entries.size();
     return 0;
   }
   EXPECT_EQ(fd, 42);
@@ -223,6 +246,68 @@ TEST_F(DnsLoaderTest, Load_MixedCaseName_StoredInLowercase) {
   const DnsKey keep{'\4', 'k', 'e', 'e', 'p', '\4', 't', 'e', 's', 't'};
   EXPECT_EQ(entries.size(), 1);
   EXPECT_TRUE(entries.count(keep));
+}
+
+TEST_F(DnsLoaderTest, Load_Zone_WrittenInLowercaseAfterNames) {
+  config.expires_ns = 5;
+  config.filter_servers = 1;
+  ASSERT_FALSE(
+      load(R"({"Zone.TEST":{"zone":true},"a.zone.test":{},"b.zone.test":{}})"));
+  const std::vector<uint8_t> zone{
+      '\4', 'z', 'o', 'n', 'e', '\4', 't', 'e', 's', 't', '\0'};
+  ASSERT_EQ(config.zone_len, zone.size());
+  EXPECT_TRUE(std::equal(zone.begin(), zone.end(), config.zone));
+  EXPECT_EQ(entries_at_config_write, 3);
+  EXPECT_EQ(config.expires_ns, 5);
+  EXPECT_EQ(config.filter_servers, 1);
+
+  ASSERT_FALSE(load(R"({"zone.test":{"zone":false}})"));
+  EXPECT_EQ(config.zone_len, 0);
+  EXPECT_EQ(config.zone[0], 0);
+}
+
+TEST_F(DnsLoaderTest, Load_Failure_KeepsZone) {
+  ASSERT_FALSE(load(R"({"zone.test":{"zone":true}})"));
+  const auto zone_len = config.zone_len;
+  for (const auto& invalid : std::vector<std::string>{
+           R"({"zone.test":{"zone":1}})",
+           R"({"zone.test":{"zone":true},"other.test":{"zone":true}})"}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_TRUE(load(invalid));
+    EXPECT_EQ(config.zone_len, zone_len);
+  }
+  update_error = ENOSPC;
+  EXPECT_TRUE(load(R"({"other.test":{"zone":true}})"));
+  EXPECT_EQ(config.zone_len, zone_len);
+}
+
+TEST_F(DnsLoaderTest, Reload_Failure_ClearsZoneUntilAFileLoads) {
+  gflags::FlagSaver saver;
+  FLAGS_reload_names = true;
+  std::optional<std::filesystem::file_time_type> json_mtime;
+  std::optional<std::filesystem::file_time_type> failed_json_mtime;
+  const auto start = std::filesystem::file_time_type::clock::now();
+  int files = 0;
+  const auto reload = [&](const std::string& json) {
+    std::ofstream(FLAGS_json_file_path) << json;
+    std::filesystem::last_write_time(
+        FLAGS_json_file_path, start + std::chrono::seconds(++files));
+    reload_map_if_changed(42, kConfigFd, json_mtime, failed_json_mtime);
+  };
+  const auto zone = wireName("zone.test");
+  config.expires_ns = 5;
+  config.filter_servers = 1;
+  reload(R"({"zone.test":{"zone":true},"old.zone.test":{}})");
+  ASSERT_EQ(config.zone_len, zone.size());
+  reload(R"({"zone.test":{"zone":true},"new.zone.test":{"A":["bad"]}})");
+  EXPECT_EQ(config.zone_len, 0);
+  EXPECT_EQ(config.expires_ns, 5);
+  EXPECT_EQ(config.filter_servers, 1);
+  EXPECT_EQ(entries.size(), 2);
+  EXPECT_TRUE(entries.count(nameKey("old.zone.test")));
+  reload(R"({"zone.test":{"zone":true},"new.zone.test":{}})");
+  ASSERT_EQ(config.zone_len, zone.size());
+  EXPECT_TRUE(std::equal(zone.begin(), zone.end(), config.zone));
 }
 
 TEST_F(DnsLoaderTest, Load_DeeplyNestedValue_ReturnsError) {

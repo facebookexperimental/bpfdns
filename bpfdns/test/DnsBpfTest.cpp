@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <numeric>
 #include <vector>
 
 #include "bpfdns/dns.shared.h"
@@ -47,6 +48,7 @@ constexpr int kDnsOpcodeShift = 11;
 constexpr uint16_t kDnsFlagAA = 1 << 10;
 constexpr uint16_t kDnsFlagRD = 1 << 8;
 constexpr uint16_t kDnsFlagAD = 1 << 5;
+constexpr uint16_t kDnsRcodeNxDomain = 3;
 constexpr uint16_t kDnsPointer = 0xc00c;
 constexpr uint32_t kDnsTTL = 12345;
 // struct answer_v4 (packed): pointer(2) + type(2) + class(2) + ttl(4) +
@@ -400,6 +402,18 @@ class DnsBpfTest : public ::testing::Test {
     ASSERT_EQ(rc, 0) << "Failed to set filter_servers: " << strerror(errno);
   }
 
+  void setZone(const std::string& zone, uint64_t expiresNs = 0) {
+    const auto name = encodeDnsName(zone);
+    const uint32_t key = 0;
+    struct dns_config config = {};
+    config.expires_ns = expiresNs;
+    config.zone_len = static_cast<__u32>(name.size());
+    memcpy(config.zone, name.data(), name.size());
+    int rc = bpf_map_update_elem(
+        bpf_map__fd(skel_->maps.dns_config), &key, &config, BPF_ANY);
+    ASSERT_EQ(rc, 0) << "Failed to set the zone: " << strerror(errno);
+  }
+
   struct RunResult {
     int retval;
     std::vector<uint8_t> data_out;
@@ -455,14 +469,16 @@ class DnsBpfTest : public ::testing::Test {
       uint16_t expectedQueryType,
       uint32_t expectedAnswerCount,
       uint32_t dname_len,
-      size_t l3Len = sizeof(struct ipv6hdr)) {
+      size_t l3Len = sizeof(struct ipv6hdr),
+      uint16_t expectedRcode = 0) {
     const size_t udpOff = sizeof(struct ethhdr) + l3Len;
     const size_t dnsOff = udpOff + sizeof(struct udphdr);
     ASSERT_GE(response.size(), dnsOff + kDnsHeaderSize);
     ASSERT_GE(response.size(), udpOff + readU16(response, udpOff + 4));
     EXPECT_EQ(udpChecksumSum(response, l3Len), 0xffff) << "Bad UDP checksum";
 
-    EXPECT_EQ(readU16(response, dnsOff + 2), kDnsFlagQR | kDnsFlagAA);
+    EXPECT_EQ(
+        readU16(response, dnsOff + 2), kDnsFlagQR | kDnsFlagAA | expectedRcode);
     EXPECT_EQ(readU16(response, dnsOff + 4), 1); // qdcount
     EXPECT_EQ(readU16(response, dnsOff + 6), expectedAnswerCount);
     EXPECT_EQ(readU16(response, dnsOff + 8), 0); // nscount
@@ -1121,4 +1137,102 @@ TEST_F(DnsBpfTest, PassThrough_UnlistedServer) {
     EXPECT_EQ(result.retval, XDP_PASS);
     EXPECT_EQ(result.data_out, pkt);
   }
+}
+
+// --- Zones ---
+
+TEST_F(DnsBpfTest, Response_NxDomain_UnlistedNameInZone) {
+  setZone("example.internal");
+  addDnsRecord("www.example.internal", {htonl(0xC0A80001)}, {});
+  const auto dnsName = encodeDnsName("ftp.example.internal");
+  for (const uint16_t type :
+       {kDnsQueryTypeA, kDnsQueryTypeAAAA, kDnsQueryTypeMX}) {
+    SCOPED_TRACE(type);
+    const auto pkt = buildDnsQueryPacket("ftp.example.internal", type);
+    const auto result = runProgram(pkt);
+    EXPECT_EQ(result.retval, XDP_TX);
+    verifyDnsResponse(
+        result.data_out,
+        type,
+        0,
+        static_cast<uint32_t>(dnsName.size()),
+        sizeof(struct ipv6hdr),
+        kDnsRcodeNxDomain);
+    verifySwappedAddresses(pkt, result.data_out);
+    EXPECT_EQ(
+        result.data_out.size(),
+        kDnsOff + kDnsHeaderSize + dnsName.size() + kDnsQueryInfoSize);
+  }
+}
+
+TEST_F(DnsBpfTest, Response_NxDomain_MixedCaseIpv4) {
+  setZone("example.internal");
+  const auto pkt =
+      toIpv4(buildDnsQueryPacket("FTP.Example.INTERNAL", kDnsQueryTypeA));
+  const auto result = runProgram(pkt);
+  EXPECT_EQ(result.retval, XDP_TX);
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeA,
+      0,
+      static_cast<uint32_t>(encodeDnsName("FTP.Example.INTERNAL").size()),
+      sizeof(struct iphdr),
+      kDnsRcodeNxDomain);
+  verifyIpv4Header(pkt, result.data_out);
+}
+
+TEST_F(DnsBpfTest, Response_ZoneNameWithoutRecords_NoData) {
+  setZone("example.internal");
+  addDnsRecord("example.internal", {}, {});
+  const auto result =
+      runProgram(buildDnsQueryPacket("example.internal", kDnsQueryTypeAAAA));
+  EXPECT_EQ(result.retval, XDP_TX);
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      0,
+      static_cast<uint32_t>(encodeDnsName("example.internal").size()));
+}
+
+TEST_F(DnsBpfTest, PassThrough_NotInZone) {
+  setZone("example.internal");
+  // Outside the zone, above it, an SRV name, and a label that only ends with
+  // the bytes of the zone
+  for (const std::string name :
+       {"ftp.example.com",
+        "internal",
+        "_http._tcp.www.example.internal",
+        "a\x07"
+        "example.internal"}) {
+    SCOPED_TRACE(name);
+    const auto pkt = buildDnsQueryPacket(name, kDnsQueryTypeA);
+    const auto result = runProgram(pkt);
+    EXPECT_EQ(result.retval, XDP_PASS);
+    EXPECT_EQ(result.data_out, pkt);
+  }
+}
+
+TEST_F(DnsBpfTest, PassThrough_ZoneAfterExpiry) {
+  setZone("example.internal", monotonicNs() - kNsPerSec);
+  const auto pkt = buildDnsQueryPacket("ftp.example.internal", kDnsQueryTypeA);
+  EXPECT_EQ(runProgram(pkt).retval, XDP_PASS);
+}
+
+TEST_F(DnsBpfTest, Stats_CountNxDomainReplies) {
+  // DNS_QUERY_STATS_NXDOMAIN_KEY
+  constexpr uint32_t nxdomainKey = 2;
+  const int nrCpus = libbpf_num_possible_cpus();
+  ASSERT_GT(nrCpus, 0);
+  setZone("example.internal");
+  const auto pkt = buildDnsQueryPacket("ftp.example.internal", kDnsQueryTypeA);
+  ASSERT_EQ(runProgram(pkt).retval, XDP_TX);
+  std::vector<uint64_t> perCpu(nrCpus);
+  ASSERT_EQ(
+      bpf_map_lookup_elem(
+          bpf_map__fd(skel_->maps.dns_stats), &nxdomainKey, perCpu.data()),
+      0);
+  // Each query runs through every loaded program.
+  EXPECT_EQ(
+      std::accumulate(perCpu.begin(), perCpu.end(), uint64_t{0}),
+      tcSkel_ ? 2u : 1u);
 }
