@@ -28,6 +28,9 @@ FIELD_SELECTOR = "spec.clusterIP!=None,spec.type!=ExternalName"
 INITIAL_EVENTS_END = "k8s.io/initial-events-end"
 HEADLESS_LABEL = "service.kubernetes.io/headless"
 MAX_RECORDS = 32  # addresses per family, as in dns.shared.h
+MAX_RRSET_RRS = 32  # SRV records per name, as in dns.shared.h
+MAX_RRSET_LEN = 1024  # bytes of a name's SRV records, as in dns.shared.h
+MAX_RRSETS = 4096  # SRV and CNAME rrsets, as in dns.shared.h
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -66,6 +69,44 @@ def valid_address(address, family):
         ):
             return str(addr)
     return None
+
+
+def srv_records(owner, targets):
+    """The SRV records of owner, equally weighted, to the (target, port) pairs
+    with valid targets, up to the first that dns_loader would drop."""
+    fit, size = [], 0
+    for target, port in targets:
+        if not valid_name(target):
+            logger.warning("skipping SRV target %s of %s: bad name", target, owner)
+            continue
+        # dns_loader writes a 12-byte header, 6 bytes of priority, weight and
+        # port, and the uncompressed target, 2 bytes longer than its name.
+        size += 20 + len(target.encode())
+        if len(fit) == MAX_RRSET_RRS or size > MAX_RRSET_LEN:
+            logger.warning(
+                "keeping %d of %d SRV records of %s: no room for more",
+                len(fit),
+                len(targets),
+                owner,
+            )
+            break
+        fit.append((target, port))
+    return [
+        {"priority": 0, "weight": max(1, 100 // len(fit)), "port": p, "target": t}
+        for t, p in fit
+    ]
+
+
+def rrset_count(names):
+    """The number of rrsets dns_loader writes for names: one per SRV name, and
+    per CNAME one for every type plus one per address family of a listed target."""
+    count = 0
+    for entry in names.values():
+        count += "SRV" in entry
+        if "CNAME" in entry:
+            target = names.get(entry["CNAME"], {})
+            count += 1 + bool(target.get("A")) + bool(target.get("AAAA"))
+    return count
 
 
 def cluster_domain(resolv_conf):
@@ -133,7 +174,8 @@ class Watcher:
         self.namespaces = NamespaceWatcher(args, self) if zone else None
 
     def render(self, svc):
-        """(creationTimestamp, fqdn, entry) of a Service bpfdns answers, or None."""
+        """(creationTimestamp, fqdn, entry, srv) of a Service bpfdns answers, or
+        None; srv holds the SRV records of its named ports, by name."""
         md, spec = svc.get("metadata") or {}, svc.get("spec") or {}
         ns, name = md.get("namespace"), md.get("name")
         if not ns or not name or ns in self.exclude:
@@ -143,12 +185,31 @@ class Watcher:
             logger.warning("skipping %s: bad name", fqdn)
             return None
         records = self.records(ns, name, spec)
+        if self.args.zone and spec.get("type") == "ExternalName":
+            target = str(spec.get("externalName") or "").rstrip(".").lower()
+            records = {"CNAME": target} if valid_name(target) else None
         # A zone lists every Service, so that none gets NXDOMAIN; those without
         # records get empty answers.
         if records is None and not self.args.zone:
             return None
         entry = {"ttl": self.args.ttl, **(records or {})}
-        return md.get("creationTimestamp") or "", fqdn, entry
+        srv = self.srv(fqdn, spec) if records and "CNAME" not in records else {}
+        return md.get("creationTimestamp") or "", fqdn, entry, srv
+
+    def srv(self, fqdn, spec):
+        """In a zone, the SRV records of the named ports of a Service with
+        cluster IPs, by name."""
+        srv = {}
+        for port in spec.get("ports") or [] if self.args.zone else []:
+            proto = str(port.get("protocol") or "TCP").lower()
+            owner = f"_{port.get('name')}._{proto}.{fqdn}".lower()
+            if port.get("name") and isinstance(port.get("port"), int):
+                srv.setdefault(owner, []).append((fqdn, port["port"]))
+        return {
+            owner: {"ttl": self.args.ttl, "SRV": srv_records(owner, targets)}
+            for owner, targets in srv.items()
+            if valid_name(owner)
+        }
 
     def records(self, ns, name, spec):
         """The A and AAAA records of a Service's cluster IPs, or None."""
@@ -407,25 +468,38 @@ class Watcher:
             domain = self.args.cluster_domain
             # Every namespace and the zone, svc.<domain>, get empty answers; a
             # Service can arrive before its namespace.
-            names = {fqdn.split(".", 1)[1]: {} for _, fqdn, _ in services}
+            names = {fqdn.split(".", 1)[1]: {} for _, fqdn, *_ in services}
             if self.namespaces:
                 names.update({name: {} for name in self.namespaces.state.values()})
             names.update({f"svc.{domain}": {"zone": True}})
-            listed = {fqdn: entry for _, fqdn, entry in services}
+            listed = {fqdn: entry for _, fqdn, entry, _ in services}
             names.update(listed)
+            for *_, srv in services:
+                names.update(srv)
             # A slice can briefly outlive its Service.
             for fqdn, entry in self.slices.names().items():
                 if fqdn in listed or fqdn.split(".", 1)[1] in listed:
                     names[fqdn] = entry
-            if len(names) <= self.args.max_names:
+            # Stub resolvers do not follow a CNAME, so cluster DNS answers for
+            # those whose target the loader cannot follow with its records.
+            for name, entry in names.items():
+                target = names.get(entry["CNAME"]) if "CNAME" in entry else {}
+                if target is None or {"CNAME", "pass"} & set(target):
+                    names[name] = {"pass": True}
+            if (
+                len(names) <= self.args.max_names
+                and rrset_count(names) <= self.args.max_rrsets
+            ):
                 return names
-            self._log_cap(now, "too many names for a zone; leaving misses to DNS")
+            self._log_cap(
+                now, "too many names or rrsets for a zone; leaving misses to DNS"
+            )
             # Without a zone, names without records go to cluster DNS too.
             services = [s for s in services if {"A", "AAAA"} & set(s[2])]
         dropped = len(services) - self.args.max_names
         if dropped > 0:
             self._log_cap(now, f"leaving the {dropped} newest Services to cluster DNS")
-        return {fqdn: entry for _, fqdn, entry in services[: self.args.max_names]}
+        return {fqdn: entry for _, fqdn, entry, _ in services[: self.args.max_names]}
 
     def _log_cap(self, now, message):
         if now - self.cap_logged >= 60:
@@ -531,6 +605,7 @@ def parse_args(argv=None):
     p.add_argument("--resolv_conf", default="/etc/resolv.conf")
     p.add_argument("--ttl", type=int, default=5)
     p.add_argument("--max_names", type=int, default=10000, help="oldest kept")
+    p.add_argument("--max_rrsets", type=int, default=MAX_RRSETS, help="in a zone")
     p.add_argument("--exclude_namespaces", default="", help="comma-separated")
     p.add_argument(
         "--zone",
@@ -549,9 +624,12 @@ def parse_args(argv=None):
         p.error(f"invalid --cluster_domain {args.cluster_domain!r}")
     if not args.apiserver:
         p.error("set --apiserver or KUBERNETES_SERVICE_HOST")
-    # dns_loader rejects files with more names than dns_map holds (10000).
+    # dns_loader rejects files with more names than dns_map holds (10000), or
+    # more rrsets than dns_rrsets holds.
     if not (0 <= args.ttl < 2**31 and 0 <= args.max_names <= 10000):
         p.error("--ttl must be in [0, 2147483647] and --max_names in [0, 10000]")
+    if not 0 <= args.max_rrsets <= MAX_RRSETS:
+        p.error(f"--max_rrsets must be in [0, {MAX_RRSETS}]")
     return args
 
 

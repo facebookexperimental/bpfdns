@@ -168,10 +168,8 @@ struct dns_name {
 };
 
 // Whether a lowercase query name ends with the zone of dns_config at a label
-// boundary. Names whose first label starts with an underscore, such as those of
-// SRV records, are left to the next server. Its loops would multiply the states
-// that the verifier walks if it were inlined, so it is a global function, which
-// the verifier checks once.
+// boundary. Its loops would multiply the states that the verifier walks if it
+// were inlined, so it is a global function, which the verifier checks once.
 __attribute__((noinline)) int dns_in_zone(
     const struct dns_name* name,
     __u32 name_len) {
@@ -180,7 +178,7 @@ __attribute__((noinline)) int dns_in_zone(
   if (!name || !config)
     return 0;
   const __u32 zone_len = config->zone_len;
-  if (!zone_len || zone_len > name_len || name->bytes[1] == '_')
+  if (!zone_len || zone_len > name_len)
     return 0;
   const __u32 zone_off = name_len - zone_len;
   __u32 off = 0;
@@ -670,6 +668,8 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
     key[i] = fold_case(name_buf[i]);
   struct dns_record* record = bpf_map_lookup_elem(&dns_map, key);
   if (!is_standard_query(&dns_head, &query_info))
+    return RESULT_SKIP;
+  if (record && record->flags & DNS_RECORD_PASS)
     return RESULT_SKIP;
   const int edns_udp_size = read_edns_udp_size(
       &dptr,

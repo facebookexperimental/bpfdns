@@ -14,12 +14,15 @@
 #define MAX_SUPPORTED_FQDN_LEN 256
 
 #define MAX_RECORDS 32
+// Queries of any type for the name pass unanswered, even in the zone.
+#define DNS_RECORD_PASS 1
 struct dns_record {
   __u32 a_count;
   __u32 aaaa_count;
   __u32 a_records[MAX_RECORDS]; // IPv4 addresses as uint32_t
   __u8 aaaa_records[MAX_RECORDS][16]; // IPv6 addresses as 16-byte arrays
   __u32 ttl; // TTL of the answers in seconds
+  __u32 flags; // DNS_RECORD_PASS or 0
 };
 
 #define MAX_DNS_SERVERS 16

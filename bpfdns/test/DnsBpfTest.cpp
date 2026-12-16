@@ -1229,12 +1229,11 @@ TEST_F(DnsBpfTest, Response_ZoneNameWithoutRecords_NoData) {
 
 TEST_F(DnsBpfTest, PassThrough_NotInZone) {
   setZone("example.internal");
-  // Outside the zone, above it, an SRV name, and a label that only ends with
-  // the bytes of the zone
+  // Outside the zone, above it, and a label that only ends with the bytes of
+  // the zone
   for (const std::string name :
        {"ftp.example.com",
         "internal",
-        "_http._tcp.www.example.internal",
         "a\x07"
         "example.internal"}) {
     SCOPED_TRACE(name);

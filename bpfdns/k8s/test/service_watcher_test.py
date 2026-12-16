@@ -40,7 +40,7 @@ class RenderTest(unittest.TestCase):
     def render(self, service, *flags):
         args = parse_args("--cluster_domain=Cluster.Local.", *flags)
         rendered = sw.Watcher(args).render(service)
-        return rendered and rendered[1:]
+        return rendered and rendered[1:3]
 
     def test_records(self):
         cases = {
@@ -617,7 +617,7 @@ class ZoneTest(unittest.TestCase):
             name = service["metadata"]["name"]
             with self.subTest(name):
                 self.assertEqual(
-                    w.render(service)[1:], (f"{name}.ns.svc.cluster.local", {"ttl": 5})
+                    w.render(service)[1:3], (f"{name}.ns.svc.cluster.local", {"ttl": 5})
                 )
 
     def test_zone_names(self):

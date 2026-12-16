@@ -541,9 +541,9 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
     for (const auto& field : records_obj.items()) {
       const std::string& key = field.key();
       if (key != "A" && key != "AAAA" && key != "CNAME" && key != "SRV" &&
-          key != "ttl" && key != "zone") {
+          key != "pass" && key != "ttl" && key != "zone") {
         return fmt::format(
-            "Unknown key \"{}\" for hostname {} (expected A, AAAA, CNAME, SRV, ttl or zone)\n",
+            "Unknown key \"{}\" for hostname {} (expected A, AAAA, CNAME, SRV, pass, ttl or zone)\n",
             key,
             hostname);
       }
@@ -551,6 +551,10 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
     if (records_obj.contains("zone") && !records_obj["zone"].is_boolean()) {
       return "Invalid zone for hostname " + hostname + ": " +
           describeValue(records_obj["zone"]);
+    }
+    if (records_obj.contains("pass") && !records_obj["pass"].is_boolean()) {
+      return "Invalid pass for hostname " + hostname + ": " +
+          describeValue(records_obj["pass"]);
     }
     const bool is_zone = records_obj.value("zone", false);
     struct dns_record dns_records = {};
@@ -611,6 +615,15 @@ load_map_from_json(int map_fd, int config_fd, int rrsets_fd = -1) {
       }
       cnames.emplace(fqdnVal, Cname{*target, dns_records.ttl, *packet});
       continue;
+    }
+    if (records_obj.value("pass", false)) {
+      // Queries of any type for the name pass through: it holds no records,
+      // and its ttl goes unused.
+      if (records_obj.size() != 1u + records_obj.contains("ttl")) {
+        return "Invalid pass for hostname " + hostname +
+            ": only ttl may go with it";
+      }
+      dns_records.flags = DNS_RECORD_PASS;
     }
     desired_entries.emplace(fqdnVal, DnsEntry{dns_records, hostname});
     if (records_obj.contains("SRV")) {
