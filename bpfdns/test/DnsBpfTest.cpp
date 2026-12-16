@@ -22,9 +22,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "bpfdns/dns.shared.h"
@@ -1871,10 +1873,29 @@ class DnsRedirectTest : public DnsRrsetTest {
     EXPECT_EQ(result.data_out, readdressed(pkt, 1, target, kTargetPort));
   }
 
+  // Also leaves the flow map as it was, so a new key gets no entry.
   void expectPassed(const std::vector<uint8_t>& pkt) {
+    const auto flows = flowEntries();
     const auto result = runTc(pkt);
     EXPECT_EQ(result.retval, TC_ACT_UNSPEC);
     EXPECT_EQ(result.data_out, pkt);
+    EXPECT_EQ(flowEntries(), flows);
+  }
+
+  // The raw keys and values of the flow map
+  std::map<std::string, std::string> flowEntries() {
+    const int fd = bpf_map__fd(skel_->maps.dns_redirect_flows);
+    std::map<std::string, std::string> entries;
+    dns_redirect_key key{};
+    dns_redirect_flow flow{};
+    for (int rc = bpf_map_get_next_key(fd, nullptr, &key); rc == 0;
+         rc = bpf_map_get_next_key(fd, &key, &key)) {
+      EXPECT_EQ(bpf_map_lookup_elem(fd, &key, &flow), 0);
+      entries.emplace(
+          std::string(reinterpret_cast<const char*>(&key), sizeof(key)),
+          std::string(reinterpret_cast<const char*>(&flow), sizeof(flow)));
+    }
+    return entries;
   }
 
   // The flow from client port 12345 with ID 0x1234
@@ -1999,6 +2020,23 @@ TEST_F(DnsRedirectTest, PassThrough_FromOrToTarget) {
   EXPECT_EQ(flowOf("fd00::1"), Flow("2001:db8::53", 1));
   setRedirect(redirectConfig(kDnsPort));
   expectPassed(toTargetAddress);
+}
+
+TEST_F(DnsRedirectTest, Redirect_AgedEntryReplaced) {
+  setRedirect(redirectConfig());
+  const auto pkt = query("www.example.net");
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  const int fd = bpf_map__fd(skel_->maps.dns_redirect_flows);
+  dns_redirect_key key{};
+  dns_redirect_flow flow{};
+  ASSERT_EQ(bpf_map_get_next_key(fd, nullptr, &key), 0);
+  ASSERT_EQ(bpf_map_lookup_elem(fd, &key, &flow), 0);
+  inet_pton(AF_INET6, "fd00::3", flow.server);
+  flow.outstanding = 3;
+  flow.created_ns = monotonicNs() - 11 * kNsPerSec;
+  ASSERT_EQ(bpf_map_update_elem(fd, &key, &flow, BPF_EXIST), 0);
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  EXPECT_EQ(flowOf("fd00::1"), Flow("fd00::2", 1));
 }
 
 TEST_F(DnsRedirectTest, Redirect_SameKeyTwice_BothCount_NotByXdp) {
