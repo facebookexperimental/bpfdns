@@ -458,6 +458,29 @@ class DnsBpfTest : public ::testing::Test {
     return testRun(bpf_program__fd(skel_->progs.dns_xdp), pkt);
   }
 
+  // For replies that XDP's headroom limit cuts short
+  RunResult runTc(const std::vector<uint8_t>& pkt) {
+    return testRun(bpf_program__fd(tcSkel_->progs.tcx_dns), pkt);
+  }
+
+  // The answers' addresses in order, from a reply to an IPv6 query
+  static std::vector<std::vector<uint8_t>> answerAddresses(
+      const std::vector<uint8_t>& response,
+      size_t dnameLen) {
+    std::vector<std::vector<uint8_t>> addresses;
+    const size_t addrLen =
+        readU16(response, kDnsOff + kDnsHeaderSize + dnameLen) == kDnsQueryTypeA
+        ? 4
+        : 16;
+    size_t off = kDnsOff + kDnsHeaderSize + dnameLen + kDnsQueryInfoSize;
+    for (uint16_t i = 0; i < readU16(response, kDnsOff + 6); i++) {
+      const auto start = response.begin() + off + 12;
+      addresses.emplace_back(start, start + addrLen);
+      off += 12 + addrLen;
+    }
+    return addresses;
+  }
+
   // Offsets within a response packet
   static constexpr size_t kUdpOff =
       sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
@@ -1235,4 +1258,90 @@ TEST_F(DnsBpfTest, Stats_CountNxDomainReplies) {
   EXPECT_EQ(
       std::accumulate(perCpu.begin(), perCpu.end(), uint64_t{0}),
       tcSkel_ ? 2u : 1u);
+}
+
+// --- Names with many addresses ---
+
+namespace {
+
+std::vector<std::array<uint8_t, 16>> ipv6Addresses(int count) {
+  std::vector<std::array<uint8_t, 16>> addresses(count);
+  for (int i = 0; i < count; i++) {
+    const auto text = "2001:db8::" + std::to_string(i + 1);
+    inet_pton(AF_INET6, text.c_str(), addresses[i].data());
+  }
+  return addresses;
+}
+
+std::vector<uint8_t> toBytes(const std::array<uint8_t, 16>& address) {
+  return {address.begin(), address.end()};
+}
+
+} // namespace
+
+TEST_F(DnsBpfTest, Response_A_AllAddressesFrom_TransactionIdOnward) {
+  std::vector<uint32_t> addresses;
+  for (uint32_t i = 1; i <= 8; i++) {
+    addresses.push_back(htonl(0xC0A80000 + i));
+  }
+  addDnsRecord("web.ns.svc.cluster.local", addresses, {});
+  const auto pkt =
+      buildDnsQueryPacket("web.ns.svc.cluster.local", kDnsQueryTypeA);
+  const auto result = runProgram(pkt);
+  ASSERT_EQ(result.retval, XDP_TX);
+  const auto dnameLen = encodeDnsName("web.ns.svc.cluster.local").size();
+  verifyDnsResponse(
+      result.data_out, kDnsQueryTypeA, 8, static_cast<uint32_t>(dnameLen));
+  // The query's transaction ID, 0x1234, is 4 modulo 8.
+  std::vector<std::vector<uint8_t>> expected;
+  for (uint32_t i = 0; i < 8; i++) {
+    const uint32_t address = addresses[(4 + i) % 8];
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&address);
+    expected.emplace_back(bytes, bytes + 4);
+  }
+  EXPECT_EQ(answerAddresses(result.data_out, dnameLen), expected);
+}
+
+TEST_F(DnsBpfTest, Response_AAAA_MoreThanFit_SubsetWithin512Bytes) {
+  if (!tcSkel_) {
+    GTEST_SKIP() << "tcx_dns needs Linux 6.6 or newer";
+  }
+  const auto addresses = ipv6Addresses(MAX_RECORDS);
+  addDnsRecord("web.ns.svc.cluster.local", {}, addresses);
+  auto pkt = buildDnsQueryPacket("web.ns.svc.cluster.local", kDnsQueryTypeAAAA);
+  const auto dnameLen = encodeDnsName("web.ns.svc.cluster.local").size();
+  // (512 - 12 - 26 - 4) / 28: 16 answers fill the 512-byte message.
+  auto result = runTc(pkt);
+  ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+  verifyDnsResponse(
+      result.data_out, kDnsQueryTypeAAAA, 16, static_cast<uint32_t>(dnameLen));
+  EXPECT_LE(result.data_out.size() - kDnsOff, 512u);
+  // From the transaction ID, 0x1234, which is 20 modulo 32, onward
+  auto answers = answerAddresses(result.data_out, dnameLen);
+  ASSERT_EQ(answers.size(), 16u);
+  EXPECT_EQ(answers.front(), toBytes(addresses[20]));
+  EXPECT_EQ(answers.back(), toBytes(addresses[3]));
+
+  // Another transaction ID starts elsewhere.
+  writeU16(pkt, kDnsOff, 1);
+  result = runTc(pkt);
+  ASSERT_EQ(result.retval, TC_ACT_REDIRECT);
+  answers = answerAddresses(result.data_out, dnameLen);
+  ASSERT_EQ(answers.size(), 16u);
+  EXPECT_EQ(answers.front(), toBytes(addresses[1]));
+}
+
+TEST_F(DnsBpfTest, Response_AAAA_XdpWithinHeadroom) {
+  addDnsRecord("web.ns.svc.cluster.local", {}, ipv6Addresses(MAX_RECORDS));
+  const auto pkt =
+      buildDnsQueryPacket("web.ns.svc.cluster.local", kDnsQueryTypeAAAA);
+  const auto result = runXdp(pkt);
+  ASSERT_EQ(result.retval, XDP_TX);
+  // 192 bytes of growth hold 6 answers of 28 bytes.
+  verifyDnsResponse(
+      result.data_out,
+      kDnsQueryTypeAAAA,
+      6,
+      static_cast<uint32_t>(encodeDnsName("web.ns.svc.cluster.local").size()));
+  EXPECT_EQ(result.data_out.size(), pkt.size() + 6 * kAnswerV6Size);
 }
