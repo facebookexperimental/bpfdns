@@ -1753,6 +1753,14 @@ TEST_F(DnsRrsetTest, Response_NxDomain_UnlistedSrvNameInZone) {
 namespace {
 
 constexpr uint16_t kTargetPort = 5353;
+// The keys of dns_redirect_stats
+enum RedirectStat : uint32_t {
+  kRedirected,
+  kRestored,
+  kUnmatched,
+  kTruncated,
+  kFragmented,
+};
 constexpr uint16_t kDnsTypeTxt = 16;
 // A server and the queries to it without a reply
 using Flow = std::pair<std::string, uint32_t>;
@@ -1885,8 +1893,7 @@ class DnsRedirectTest : public DnsRrsetTest {
     return Flow{server, flow.outstanding};
   }
 
-  static uint64_t redirectedCount(struct bpf_map* stats) {
-    const uint32_t key = 0; // DNS_REDIRECT_STATS_REDIRECTED_KEY
+  static uint64_t redirectStat(struct bpf_map* stats, RedirectStat key) {
     std::vector<uint64_t> perCpu(libbpf_num_possible_cpus());
     EXPECT_EQ(bpf_map_lookup_elem(bpf_map__fd(stats), &key, perCpu.data()), 0);
     return std::accumulate(perCpu.begin(), perCpu.end(), uint64_t{0});
@@ -2001,7 +2008,7 @@ TEST_F(DnsRedirectTest, Redirect_SameKeyTwice_BothCount_NotByXdp) {
   EXPECT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
   expectPassed(query("www.example.com"));
   EXPECT_EQ(flowOf("fd00::1"), Flow("fd00::2", 2));
-  EXPECT_EQ(redirectedCount(skel_->maps.dns_redirect_stats), 2);
+  EXPECT_EQ(redirectStat(skel_->maps.dns_redirect_stats, kRedirected), 2);
   const auto xdp = runXdp(pkt);
   EXPECT_EQ(xdp.retval, XDP_PASS);
   EXPECT_EQ(xdp.data_out, pkt);
@@ -2026,6 +2033,221 @@ TEST_F(DnsRedirectTest, PassThrough_HostLoaderAfterPodLoader) {
     EXPECT_EQ(result.data_out, pod.data_out);
     EXPECT_EQ(
         testRun(hostFd, query("www.example.net")).retval, TC_ACT_REDIRECT);
-    EXPECT_EQ(redirectedCount(host->maps.dns_redirect_stats), 1);
+    EXPECT_EQ(redirectStat(host->maps.dns_redirect_stats, kRedirected), 1);
   }
+}
+
+// --- Restored replies ---
+
+namespace {
+
+constexpr uint16_t kDnsFlagTC = 1 << 9;
+
+size_t dnsOffOf(const std::vector<uint8_t>& pkt) {
+  return sizeof(struct ethhdr) + l3LenOf(pkt) + sizeof(struct udphdr);
+}
+
+// The target's reply to a query, with QR and flags set
+std::vector<uint8_t> replyTo(
+    const std::vector<uint8_t>& query,
+    uint16_t flags = 0) {
+  const bool v4 = l3LenOf(query) == sizeof(struct iphdr);
+  auto pkt = query;
+  const size_t flagsOff = dnsOffOf(pkt) + 2;
+  writeU16(pkt, flagsOff, readU16(pkt, flagsOff) | kDnsFlagQR | flags);
+  pkt = readdressed(pkt, 1, v4 ? "10.0.0.1" : "fd00::1", kClientPort);
+  return readdressed(pkt, 0, v4 ? "192.0.2.53" : "2001:db8::53", kTargetPort);
+}
+
+// The reply as if from the query's server
+std::vector<uint8_t> fromServer(const std::vector<uint8_t>& reply) {
+  const bool v4 = l3LenOf(reply) == sizeof(struct iphdr);
+  return readdressed(reply, 0, v4 ? "10.0.0.2" : "fd00::2", kDnsPort);
+}
+
+} // namespace
+
+class DnsReplyTest : public DnsRedirectTest {
+ protected:
+  void SetUp() override {
+    DnsRedirectTest::SetUp();
+    if (!IsSkipped() && !HasFatalFailure()) {
+      setRedirect(redirectConfig());
+    }
+  }
+
+  RunResult runReply(const std::vector<uint8_t>& pkt, __u32 flags = 0) {
+    return testRun(bpf_program__fd(tcSkel_->progs.tcx_dns_reply), pkt, flags);
+  }
+
+  // Redirects the query and runs the reply on a CHECKSUM_NONE skb and, where
+  // the kernel checks skb->csum, after the query again on a CHECKSUM_COMPLETE
+  // one.
+  void expectRestored(
+      const std::vector<uint8_t>& query,
+      const std::vector<uint8_t>& reply) {
+    ASSERT_EQ(runTc(query).retval, TC_ACT_UNSPEC);
+    const auto result = runReply(reply);
+    EXPECT_EQ(result.retval, TC_ACT_UNSPEC);
+    EXPECT_EQ(result.data_out, fromServer(reply));
+    if (checksumComplete_) {
+      ASSERT_EQ(runTc(query).retval, TC_ACT_UNSPEC);
+      const auto complete = runReply(reply, BPF_F_TEST_SKB_CHECKSUM_COMPLETE);
+      EXPECT_EQ(complete.retval, result.retval) << "CHECKSUM_COMPLETE";
+      EXPECT_EQ(complete.data_out, result.data_out) << "CHECKSUM_COMPLETE";
+    }
+  }
+
+  void expectReplyPassed(const std::vector<uint8_t>& reply) {
+    const auto result = runReply(reply);
+    EXPECT_EQ(result.retval, TC_ACT_UNSPEC);
+    EXPECT_EQ(result.data_out, reply);
+  }
+
+  uint64_t replyStat(RedirectStat key) {
+    return redirectStat(skel_->maps.dns_redirect_stats, key);
+  }
+};
+
+TEST_F(DnsReplyTest, Restore_Ipv6AndIpv4_Once) {
+  const auto ipv6 = query("www.example.net");
+  for (const auto& pkt : {ipv6, withChecksums(toIpv4(ipv6))}) {
+    const auto reply = replyTo(pkt);
+    expectRestored(pkt, reply);
+    expectReplyPassed(reply);
+  }
+  EXPECT_EQ(flowOf("fd00::1"), std::nullopt);
+  EXPECT_EQ(flowOf("::ffff:10.0.0.1"), std::nullopt);
+  EXPECT_EQ(replyStat(kUnmatched), 2);
+}
+
+TEST_F(DnsReplyTest, Restore_Ipv4ZeroUdpChecksumStaysZero) {
+  const auto pkt = withChecksums(
+      toIpv4(buildDnsQueryPacket("www.example.net", kDnsQueryTypeA)), false);
+  const auto reply = replyTo(pkt);
+  ASSERT_EQ(readU16(reply, dnsOffOf(reply) - 2), 0);
+  expectRestored(pkt, reply);
+}
+
+TEST_F(DnsReplyTest, Restore_SameKeyTwice_ThirdReplyUnmatched) {
+  const auto pkt = query("www.example.net");
+  const auto reply = replyTo(pkt);
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  EXPECT_EQ(runReply(reply).data_out, fromServer(reply));
+  EXPECT_EQ(flowOf("fd00::1"), Flow("fd00::2", 1));
+  EXPECT_EQ(runReply(reply).data_out, fromServer(reply));
+  EXPECT_EQ(flowOf("fd00::1"), std::nullopt);
+  expectReplyPassed(reply);
+  EXPECT_EQ(replyStat(kRestored), 2);
+  EXPECT_EQ(replyStat(kUnmatched), 1);
+}
+
+TEST_F(DnsReplyTest, PassThrough_OtherReplies) {
+  const auto pkt = query("www.example.net");
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  const auto reply = replyTo(pkt);
+  auto otherId = reply;
+  writeU16(otherId, kDnsOff, 0x4321);
+  auto qrClear = reply;
+  writeU16(qrClear, kDnsFlagsOff, 0);
+  auto tcp = reply;
+  tcp[sizeof(struct ethhdr) + offsetof(struct ipv6hdr, nexthdr)] = IPPROTO_TCP;
+  const std::vector<std::vector<uint8_t>> replies = {
+      withChecksums(otherId),
+      readdressed(reply, 1, "fd00::1", kClientPort + 1),
+      readdressed(reply, 0, "2001:db8::54", kTargetPort),
+      readdressed(reply, 0, "2001:db8::53", kDnsPort),
+      withChecksums(qrClear),
+      tcp,
+  };
+  for (size_t i = 0; i < replies.size(); i++) {
+    SCOPED_TRACE(i);
+    expectReplyPassed(replies[i]);
+  }
+  EXPECT_EQ(flowOf("fd00::1"), Flow("fd00::2", 1));
+  EXPECT_EQ(replyStat(kUnmatched), 2);
+}
+
+TEST_F(DnsReplyTest, PassThrough_AgedEntryDeleted) {
+  const auto pkt = query("www.example.net");
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  const int fd = bpf_map__fd(skel_->maps.dns_redirect_flows);
+  dns_redirect_key key{};
+  dns_redirect_flow flow{};
+  ASSERT_EQ(bpf_map_get_next_key(fd, nullptr, &key), 0);
+  ASSERT_EQ(bpf_map_lookup_elem(fd, &key, &flow), 0);
+  flow.created_ns = monotonicNs() - 11 * kNsPerSec;
+  ASSERT_EQ(bpf_map_update_elem(fd, &key, &flow, BPF_EXIST), 0);
+  expectReplyPassed(replyTo(pkt));
+  EXPECT_EQ(flowOf("fd00::1"), std::nullopt);
+  EXPECT_EQ(replyStat(kUnmatched), 1);
+}
+
+TEST_F(DnsReplyTest, PassThrough_LocalAnswer) {
+  addDnsRecord("www.example.net", {htonl(0xC0000201)}, {});
+  const auto answer = runTc(query("www.example.net"));
+  ASSERT_EQ(answer.retval, TC_ACT_REDIRECT);
+  expectReplyPassed(answer.data_out);
+  EXPECT_EQ(replyStat(kUnmatched), 0);
+}
+
+TEST_F(DnsReplyTest, PassThrough_Fragments_Counted) {
+  const auto ipv6 = query("www.example.net");
+  ASSERT_EQ(runTc(ipv6).retval, TC_ACT_UNSPEC);
+  auto reply = replyTo(ipv6);
+  reply[sizeof(struct ethhdr) + offsetof(struct ipv6hdr, nexthdr)] =
+      IPPROTO_FRAGMENT;
+  expectReplyPassed(reply);
+  const auto ipv4 = withChecksums(toIpv4(ipv6));
+  ASSERT_EQ(runTc(ipv4).retval, TC_ACT_UNSPEC);
+  reply = replyTo(ipv4);
+  // More Fragments
+  writeU16(
+      reply, sizeof(struct ethhdr) + offsetof(struct iphdr, frag_off), 0x2000);
+  expectReplyPassed(withChecksums(reply, false));
+  EXPECT_EQ(replyStat(kFragmented), 2);
+  EXPECT_EQ(flowOf("::ffff:10.0.0.1"), Flow("::ffff:10.0.0.2", 1));
+}
+
+TEST_F(DnsReplyTest, Restore_AfterLeaseExpiredAndWhileDown) {
+  const auto pkt = query("www.example.net");
+  const auto reply = replyTo(pkt);
+  std::vector<dns_redirect_config> configs(2, redirectConfig());
+  configs[0].expires_ns = monotonicNs() - kNsPerSec;
+  configs[1].targets[1].up = 0;
+  for (const auto& config : configs) {
+    setRedirect(redirectConfig());
+    ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+    setRedirect(config);
+    EXPECT_EQ(runReply(reply).data_out, fromServer(reply));
+  }
+}
+
+TEST_F(DnsReplyTest, Restore_CountsTruncated) {
+  const auto pkt = query("www.example.net");
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  const auto truncated = replyTo(pkt, kDnsFlagTC);
+  EXPECT_EQ(runReply(truncated).data_out, fromServer(truncated));
+  EXPECT_EQ(runReply(replyTo(pkt)).data_out, fromServer(replyTo(pkt)));
+  EXPECT_EQ(replyStat(kRestored), 2);
+  EXPECT_EQ(replyStat(kTruncated), 1);
+}
+
+// The reply program of a loader on the host device, with maps of its own
+TEST_F(DnsReplyTest, PassThrough_HostLoaderReplyProgram) {
+  std::unique_ptr<dns_tc_bpf, decltype(&dns_tc_bpf__destroy)> host(
+      dns_tc_bpf__open_and_load(), dns_tc_bpf__destroy);
+  ASSERT_NE(host, nullptr);
+  setRedirect(redirectConfig(), host->maps.dns_redirect);
+  const auto pkt = query("www.example.net");
+  ASSERT_EQ(runTc(pkt).retval, TC_ACT_UNSPEC);
+  const auto reply = replyTo(pkt);
+  const auto result =
+      testRun(bpf_program__fd(host->progs.tcx_dns_reply), reply);
+  EXPECT_EQ(result.retval, TC_ACT_UNSPEC);
+  EXPECT_EQ(result.data_out, reply);
+  EXPECT_EQ(redirectStat(host->maps.dns_redirect_stats, kUnmatched), 1);
+  EXPECT_EQ(runReply(reply).data_out, fromServer(reply));
 }
