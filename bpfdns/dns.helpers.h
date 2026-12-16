@@ -361,14 +361,13 @@ __attribute__((noinline)) __u32 build_v6_answers(
 // bytes (XDP_PACKET_HEADROOM), less the struct xdp_frame kept there.
 #define XDP_MAX_REPLY_GROWTH 192
 
-// How many answers of answer_size bytes a reply can hold: its DNS message, with
-// opt_len bytes of OPT record, stays within msg_size, and under XDP within the
+// How many bytes of answers a reply can hold: its DNS message, with opt_len
+// bytes of OPT record, stays within msg_size, and under XDP within the
 // headroom.
-static __always_inline __u32 answers_that_fit(
+static __always_inline __u32 answer_room(
     void* ctx,
     __u32 trans_off,
     __u32 dname_len,
-    __u32 answer_size,
     __u32 msg_size,
     __u32 opt_len) {
   const __u32 fixed_len =
@@ -380,7 +379,57 @@ static __always_inline __u32 answers_that_fit(
   if (growth_room < room)
     room = growth_room;
 #endif
-  return room / answer_size;
+  return room;
+}
+
+// The rrset of a lowercase name for a query type, or for every type.
+static __always_inline struct dns_rrset* lookup_rrset(
+    const __u64* name,
+    __u16 qtype) {
+  __u32 zero = 0;
+  struct dns_rrset_key* key = bpf_map_lookup_elem(&dns_rrset_key_buf, &zero);
+  if (!key)
+    return NULL;
+  for (int i = 0; i < MAX_SUPPORTED_FQDN_LEN / 8; i++)
+    ((__u64*)key->name)[i] = name[i];
+  key->type = qtype;
+  key->padding = 0;
+  struct dns_rrset* rrset = bpf_map_lookup_elem(&dns_rrsets, key);
+  if (rrset)
+    return rrset;
+  key->type = DNS_RRSET_ANY_TYPE;
+  return bpf_map_lookup_elem(&dns_rrsets, key);
+}
+
+// Copies the records of an rrset that fit in room bytes to the answers of the
+// tail, and zeroes the 3 bytes after them, which the checksum may read. Returns
+// the number of records in the upper 16 bits and their length in the lower
+// ones. Its loops would multiply the states that the verifier walks if it were
+// inlined, so it is a global function, which the verifier checks once.
+__attribute__((noinline)) __u32 dns_put_rrset(
+    struct dns_query_response_tail* tail,
+    const struct dns_rrset* rrset,
+    __u32 room) {
+  if (!tail || !rrset)
+    return 0;
+  __u32 count = 0;
+  __u32 len = 0;
+  for (__u32 i = 0; i < MAX_RRSET_RRS && i < rrset->count; i++) {
+    const __u32 end = rrset->ends[i];
+    if (end > room || end > MAX_RRSET_LEN)
+      break;
+    count = i + 1;
+    len = end;
+  }
+  __u8* answers = (__u8*)tail + sizeof(tail->info);
+  for (__u32 i = 0; i < MAX_RRSET_LEN / 4; i++)
+    ((__u32*)answers)[i] = ((const __u32*)rrset->data)[i];
+  barrier_var(len); // keeps the check for the verifier
+  if (len > MAX_RRSET_LEN)
+    return 0;
+  for (__u32 i = 0; i < 3; i++)
+    answers[len + i] = 0;
+  return count << 16 | len;
 }
 
 // The UDP size that an EDNS query advertises, from 512 to DNS_EDNS_UDP_SIZE: 0
@@ -404,7 +453,8 @@ static __always_inline int read_edns_udp_size(
   return size < DNS_EDNS_UDP_SIZE ? size : DNS_EDNS_UDP_SIZE;
 }
 
-// Puts an OPT record and the padding byte at off in the tail.
+// Puts an OPT record at off in the tail, and zeroes the 3 bytes after it, which
+// the checksum may read.
 static __always_inline void put_opt(
     struct dns_query_response_tail* tail,
     __u32 off) {
@@ -435,23 +485,30 @@ static __always_inline void compute_udp_checksum(
   CSUM_DIFF_ADD(dns_name, aligned_dname_len);
   // The tail starts right after the name, at an odd offset when dname_len is
   // odd; rotate its sum onto the 16-bit word boundary before adding it.
-  // bpf_csum_diff() sums whole 32-bit words, at most 512 bytes of them; a tail
-  // that ends with an OPT record has a zero byte of padding after it.
+  // bpf_csum_diff() sums whole 32-bit words, at most 512 bytes of them; zero
+  // bytes pad the tail to whole words.
   // The verifier's bound of the rounded length can exceed the tail.
   __u32 tail_words_len = (dns_tail_size + 3) & ~3U;
   barrier_var(tail_words_len);
   if (tail_words_len > sizeof(struct dns_query_response_tail))
     tail_words_len = sizeof(struct dns_query_response_tail);
   barrier_var(tail_words_len);
-  const __u32 first_len = tail_words_len < 512 ? tail_words_len : 512;
-  __u32 tail_csum = bpf_csum_diff(NULL, 0, (__be32*)tail_ptr, first_len, 0);
-  if (tail_words_len > 512)
+  __u32 tail_csum = 0;
+  for (__u32 start = 0; start < sizeof(struct dns_query_response_tail);
+       start += 512) {
+    if (start >= tail_words_len)
+      break;
+    __u32 len = tail_words_len - start;
+    // The verifier doesn't carry the comparison above over to len: bound it by
+    // what is left of the tail, a constant in each iteration.
+    barrier_var(len);
+    if (len > sizeof(struct dns_query_response_tail) - start)
+      len = sizeof(struct dns_query_response_tail) - start;
+    if (len > 512)
+      len = 512;
     tail_csum = bpf_csum_diff(
-        NULL,
-        0,
-        (__be32*)((__u8*)tail_ptr + 512),
-        tail_words_len - 512,
-        tail_csum);
+        NULL, 0, (__be32*)((__u8*)tail_ptr + start), len, tail_csum);
+  }
   if (dname_len & 1)
     tail_csum = (tail_csum >> 8) | (tail_csum << 24);
   csum = csum_add(csum, tail_csum);
@@ -625,43 +682,36 @@ static __always_inline int process_packet(void* ctx, __u32 l3_len) {
 
   __u32 records_cnt = 0;
   __u16 rcode = 0;
-  __u32 stats_key = DNS_QUERY_STATS_NXDOMAIN_KEY;
+  __u32 stats_key = DNS_QUERY_STATS_OTHER_KEY;
   const __u16 qtype = bpf_ntohs(query_info.type);
+  const __u32 room = answer_room(ctx, trans_off, dname_len, msg_size, opt_len);
   tail->info = query_info;
-  if (!record) {
-    if (!in_zone((const __u8*)key, dname_len))
-      return RESULT_SKIP;
-    rcode = DNS_RCODE_NXDOMAIN;
-  } else if (qtype == DNS_QUERY_TYPE_A) {
+  struct dns_rrset* rrset = NULL;
+  if (record && qtype == DNS_QUERY_TYPE_A) {
     records_cnt = build_v4_answers(
-        record,
-        tail,
-        answers_that_fit(
-            ctx,
-            trans_off,
-            dname_len,
-            sizeof(struct answer_v4),
-            msg_size,
-            opt_len),
-        dns_head.h.trans_id);
+        record, tail, room / sizeof(struct answer_v4), dns_head.h.trans_id);
     dns_tail_size += records_cnt * sizeof(struct answer_v4);
     stats_key = DNS_QUERY_STATS_V4_KEY;
-  } else if (qtype == DNS_QUERY_TYPE_AAAA) {
+  } else if (record && qtype == DNS_QUERY_TYPE_AAAA) {
     records_cnt = build_v6_answers(
-        record,
-        tail,
-        answers_that_fit(
-            ctx,
-            trans_off,
-            dname_len,
-            sizeof(struct answer_v6),
-            msg_size,
-            opt_len),
-        dns_head.h.trans_id);
+        record, tail, room / sizeof(struct answer_v6), dns_head.h.trans_id);
     dns_tail_size += records_cnt * sizeof(struct answer_v6);
     stats_key = DNS_QUERY_STATS_V6_KEY;
-  } else {
+  } else if ((rrset = lookup_rrset(key, qtype))) {
+    const __u32 put = dns_put_rrset(tail, rrset, room);
+    records_cnt = put >> 16;
+    const __u32 rrset_len = put & 0xffff;
+    if (records_cnt > MAX_RRSET_RRS || rrset_len > MAX_RRSET_LEN)
+      return RESULT_SKIP;
+    // If none fit, an empty answer would deny that the records exist.
+    if (!records_cnt && rrset->count)
+      return RESULT_SKIP;
+    dns_tail_size += rrset_len;
+  } else if (!in_zone((const __u8*)key, dname_len)) {
     return RESULT_SKIP;
+  } else if (!record) {
+    rcode = DNS_RCODE_NXDOMAIN;
+    stats_key = DNS_QUERY_STATS_NXDOMAIN_KEY;
   }
   // The verifier loses the bound of the tail's size through the answers; the
   // OPT record, the checksum and the packet write rely on it. The barriers

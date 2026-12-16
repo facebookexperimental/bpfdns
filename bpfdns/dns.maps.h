@@ -22,7 +22,7 @@ struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __type(key, __u32);
   __type(value, __u64);
-  __uint(max_entries, 3);
+  __uint(max_entries, 4);
 } dns_stats SEC(".maps");
 
 struct {
@@ -40,6 +40,22 @@ struct {
   __type(key, struct in6_addr);
   __type(value, __u8);
 } dns_servers SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, MAX_RRSETS);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, struct dns_rrset_key);
+  __type(value, struct dns_rrset);
+} dns_rrsets SEC(".maps");
+
+// The key of an rrset lookup
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct dns_rrset_key);
+  __uint(max_entries, 1);
+} dns_rrset_key_buf SEC(".maps");
 
 // The query name as asked (0) and in lowercase (1), which don't fit on the BPF
 // stack

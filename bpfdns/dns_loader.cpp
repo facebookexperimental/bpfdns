@@ -651,6 +651,7 @@ void print_stats(int map_stats_fd) {
   std::vector<uint64_t> v4_hits(nr_cpus);
   std::vector<uint64_t> v6_hits(nr_cpus);
   std::vector<uint64_t> nxdomain_replies(nr_cpus);
+  std::vector<uint64_t> other_replies(nr_cpus);
 
   if (bpf_map_lookup_elem(map_stats_fd, &key, v4_hits.data()) != 0) {
     std::cout << "Failed to lookup stats map" << std::endl;
@@ -669,6 +670,12 @@ void print_stats(int map_stats_fd) {
     return;
   }
 
+  key = 3;
+  if (bpf_map_lookup_elem(map_stats_fd, &key, other_replies.data()) != 0) {
+    std::cout << "Failed to lookup stats map" << std::endl;
+    return;
+  }
+
   uint64_t total_v4_hits = 0;
   for (int i = 0; i < nr_cpus; i++) {
     total_v4_hits += v4_hits[i];
@@ -681,6 +688,10 @@ void print_stats(int map_stats_fd) {
   for (int i = 0; i < nr_cpus; i++) {
     total_nxdomain_replies += nxdomain_replies[i];
   }
+  uint64_t total_other_replies = 0;
+  for (int i = 0; i < nr_cpus; i++) {
+    total_other_replies += other_replies[i];
+  }
 
   fmt::print("\n{:=^60}\n", "");
   fmt::print("DNS Statistics\n");
@@ -688,6 +699,7 @@ void print_stats(int map_stats_fd) {
   fmt::print("V4 hosts resolved:     {}\n", total_v4_hits);
   fmt::print("V6 hosts resolved:     {}\n", total_v6_hits);
   fmt::print("NXDOMAIN replies:      {}\n", total_nxdomain_replies);
+  fmt::print("Other replies:         {}\n", total_other_replies);
 }
 
 std::optional<std::string> pinMaps(
